@@ -1,4 +1,5 @@
 import { Quest } from './quest.js';
+import { isAuthStatusError } from './questClient.js';
 
 const QuestTaskConfigType = {
     WATCH_VIDEO:           'WATCH_VIDEO',
@@ -18,9 +19,10 @@ export class QuestManager {
     }
 
     static fromResponse(client, response) {
+        const list = Array.isArray(response?.quests) ? response.quests : [];
         return new QuestManager(
             client,
-            response.quests.map((quest) => Quest.create(quest)),
+            list.map((quest) => Quest.create(quest)),
         );
     }
 
@@ -51,21 +53,24 @@ export class QuestManager {
     async claimRewards(log = console.log) {
         try {
             const fresh = await this.client.get('/quests/@me');
-            for (const q of fresh.quests) {
-                const existing = this.#quests.get(q.id);
-                if (existing && q.user_status) existing.updateUserStatus(q.user_status);
+            if (Array.isArray(fresh?.quests)) {
+                for (const q of fresh.quests) {
+                    const existing = this.#quests.get(q.id);
+                    if (existing && q.user_status) existing.updateUserStatus(q.user_status);
+                }
             }
         } catch { /* use stale state */ }
 
         const claimable = this.getClaimable();
         let claimed = 0;
         for (const quest of claimable) {
+            const questName = quest.config?.messages?.quest_name ?? quest.id;
             try {
                 await this.client.post(`/quests/${quest.id}/claim-reward`);
                 claimed++;
-                log(`Claimed reward for "${quest.config.messages.quest_name}"`);
+                log(`Claimed reward for "${questName}"`);
             } catch (err) {
-                log(`Could not claim reward for "${quest.config.messages.quest_name}": ${err.message}`);
+                log(`Could not claim reward for "${questName}": ${err.message}`);
             }
         }
         return claimed;
@@ -89,13 +94,15 @@ export class QuestManager {
     async #refreshQuestStatus(quest) {
         try {
             const fresh = await this.client.get('/quests/@me');
-            const updated = fresh.quests.find((q) => q.id === quest.id);
+            const updated = Array.isArray(fresh?.quests)
+                ? fresh.quests.find((q) => q.id === quest.id)
+                : null;
             if (updated?.user_status) quest.updateUserStatus(updated.user_status);
         } catch { /* ignore */ }
     }
 
     async doingQuest(quest, log = console.log) {
-        const questName = quest.config.messages.quest_name;
+        const questName = quest.config?.messages?.quest_name ?? quest.id;
 
         if (!quest.isEnrolledQuest()) {
             log(`Enrolling in quest "${questName}"...`);
@@ -107,7 +114,7 @@ export class QuestManager {
             }
         }
 
-        const taskConfig = quest.config.task_config ?? quest.config.task_config_v2;
+        const taskConfig = quest.config?.task_config ?? quest.config?.task_config_v2;
         if (!taskConfig) {
             log(`[FAIL] "${questName}": task_config is missing from Discord's response.`);
             return false;
@@ -128,9 +135,9 @@ export class QuestManager {
         log(`[INFO] "${questName}": using task type "${taskName}"`);
 
         const task = tasks[taskName];
-        const secondsNeeded = task.target;
+        const secondsNeeded = Number(task.target) || 0;
         const eventName = task.event_name ?? task.type ?? taskName;
-        const applicationName = quest.config.application.name;
+        const applicationName = quest.config?.application?.name ?? 'Application';
 
         if (taskName === 'WATCH_VIDEO' || taskName === 'WATCH_VIDEO_ON_MOBILE') {
             const maxFuture = 10, speed = 7, interval = 1;
@@ -139,8 +146,10 @@ export class QuestManager {
                 : Date.now();
 
             let secondsDone = readProgress(quest, eventName, taskName);
+            let completedFlag = quest.isCompleted();
+            let consecutiveErrors = 0;
 
-            while (true) {
+            while (!completedFlag && secondsDone < secondsNeeded) {
                 const elapsed = Math.floor((Date.now() - enrolledAt) / 1000);
                 const maxAllowed = elapsed + maxFuture;
                 const diff = maxAllowed - secondsDone;
@@ -152,9 +161,26 @@ export class QuestManager {
                             timestamp: Math.min(secondsNeeded, timestamp + Math.random()),
                         });
                         secondsDone = Math.min(secondsNeeded, timestamp);
-                        if (res?.completed_at || res?.user_status?.completed_at) break;
+                        consecutiveErrors = 0;
+                        const status = extractStatus(res);
+                        if (status && typeof status === 'object') {
+                            quest.updateUserStatus(status);
+                        }
+                        if (res?.completed_at || res?.user_status?.completed_at || quest.isCompleted()) {
+                            completedFlag = true;
+                            break;
+                        }
                     } catch (err) {
-                        log(`Video progress beat failed for "${questName}": ${err.message}. Retrying...`);
+                        if (isAuthStatusError(err)) {
+                            log(`Auth error during video progress for "${questName}": ${err.message}. Stopping.`);
+                            return false;
+                        }
+                        consecutiveErrors++;
+                        log(`Video progress beat failed for "${questName}" (attempt ${consecutiveErrors}): ${err.message}`);
+                        if (consecutiveErrors >= 5) {
+                            log(`Too many video progress failures for "${questName}". Giving up.`);
+                            return false;
+                        }
                     }
                 }
 
@@ -163,10 +189,26 @@ export class QuestManager {
             }
 
             try {
-                await this.client.post(`/quests/${quest.id}/video-progress`, { timestamp: secondsNeeded });
-            } catch { /* best effort */ }
+                const finalRes = await this.client.post(`/quests/${quest.id}/video-progress`, { timestamp: secondsNeeded });
+                const status = extractStatus(finalRes);
+                if (status && typeof status === 'object') {
+                    quest.updateUserStatus(status);
+                }
+            } catch (err) {
+                if (isAuthStatusError(err)) {
+                    log(`Auth error finalizing video progress for "${questName}": ${err.message}.`);
+                    return false;
+                }
+            }
+
+            await this.#refreshQuestStatus(quest);
+            if (!quest.isCompleted() && secondsDone < secondsNeeded) {
+                log(`Quest "${questName}" did not complete all required progress.`);
+                return false;
+            }
 
             log(`Quest "${questName}" completed!`);
+            return true;
 
         } else if (taskName === 'PLAY_ON_DESKTOP') {
             const interval = 30;
@@ -176,12 +218,12 @@ export class QuestManager {
 
             while (!quest.isCompleted()) {
                 if (Date.now() - startTime > maxDurationMs) {
-                    log(`Quest "${questName}" timed out.`);
+                    log(`Quest "${questName}" timed out before completion.`);
                     try {
                         const res = await this.client.post(`/quests/${quest.id}/heartbeat`, { stream_key: null, terminal: true });
                         quest.updateUserStatus(extractStatus(res));
                     } catch { /* ignore */ }
-                    return true;
+                    return quest.isCompleted();
                 }
 
                 try {
@@ -189,9 +231,16 @@ export class QuestManager {
                     quest.updateUserStatus(extractStatus(res));
                     consecutiveErrors = 0;
                 } catch (err) {
+                    if (isAuthStatusError(err)) {
+                        log(`Auth error during heartbeat for "${questName}": ${err.message}. Stopping.`);
+                        return false;
+                    }
                     consecutiveErrors++;
                     log(`Heartbeat failed for "${questName}" (attempt ${consecutiveErrors}): ${err.message}`);
-                    if (consecutiveErrors >= 5) { log(`Too many heartbeat failures for "${questName}". Giving up.`); return false; }
+                    if (consecutiveErrors >= 5) {
+                        log(`Too many heartbeat failures for "${questName}". Giving up.`);
+                        return false;
+                    }
                     await this.#timeout(5_000);
                     continue;
                 }
@@ -212,6 +261,7 @@ export class QuestManager {
                 quest.updateUserStatus(extractStatus(res));
             } catch { /* best effort */ }
 
+            await this.#refreshQuestStatus(quest);
             log(`Quest "${questName}" completed!`);
             return true;
 
@@ -223,7 +273,7 @@ export class QuestManager {
             return false;
         }
 
-        return true;
+        return false;
     }
 }
 
