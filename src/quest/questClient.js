@@ -149,13 +149,3 @@ export class QuestClient {
     async fetchQuestsRaw() { return this.get('/quests/@me'); }
     async fetchUserRaw()   { return this.get('/users/@me'); }
 }
-```[span_3](start_span)[span_3](end_span)[span_4](start_span)[span_4](end_span)[span_5](start_span)[span_5](end_span)[span_6](start_span)[span_6](end_span)
-
-### Is Update Mein Kya Badla Hai
-
-* **Token Validation:** Khali ya whitespace-only token par turant `401: Missing token` error aata hai, aur `hasToken()` helper add kiya gaya hai.
-* **Auth Errors Par Stop:** `401` aur `403` par retry nahi hota, aur `isAuthStatusError(err)` export kiya gaya hai.
-* **Headers Consistency:** Hardcoded `'vi'` aur `'Asia/Saigon'` ke bajay `Constants.Properties` aur system timezone fallback use kiya gaya hai.
-* **Safe Response Parsing:** Empty ya non-JSON response par `#parseResponseBody` crash hone se bachata hai[span_7](start_span)[span_7](end_span)[span_8](start_span)[span_8](end_span).
-
-Kya aap agla step (`questManager.js` ya `tokenStore.js`) update karwana chahte hain?
