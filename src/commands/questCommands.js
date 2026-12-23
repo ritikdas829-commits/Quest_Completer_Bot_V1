@@ -141,62 +141,65 @@ function extractPercentFromLog(msg) {
     return null;
 }
 
+function resolveAssetUrl(raw, questId, appId, kind) {
+    if (!raw || typeof raw !== 'string') return null;
+    const val = raw.trim();
+    if (!val) return null;
+
+    if (/^https?:\/\//i.test(val)) return val;
+    if (val.startsWith('//')) return `https:${val}`;
+    if (val.startsWith('quests/')) return `https://cdn.discordapp.com/${val}`;
+
+    const hasExt = /\.(png|jpe?g|webp|gif)(\?.*)?$/i.test(val);
+    if (kind === 'icon' && appId) {
+        return hasExt
+            ? `https://cdn.discordapp.com/app-icons/${appId}/${val}`
+            : `https://cdn.discordapp.com/app-icons/${appId}/${val}.png?size=512`;
+    }
+    if (kind === 'tile' && appId) {
+        return hasExt
+            ? `https://cdn.discordapp.com/app-assets/${appId}/quest-assets/${val}`
+            : `https://cdn.discordapp.com/app-assets/${appId}/quest-assets/${val}.png`;
+    }
+    if (questId) {
+        return `https://cdn.discordapp.com/quests/${questId}/${val}`;
+    }
+    return null;
+}
+
 // 🎯 OFFICIAL QUESTS CDN BANNER & LOGO/THUMBNAIL RESOLVER
 function getQuestMedia(quest) {
-    const data = quest?.toJSON?.() ?? {};
+    const data = typeof quest?.toJSON === 'function' ? quest.toJSON() : {};
     const config = quest?.config ?? data.config ?? {};
     const assets = config.assets ?? {};
-    const questId = quest?.id || data.id;
+    const questId = String(quest?.id ?? data.id ?? '').trim() || null;
+
+    const app = quest?.application ?? config.application ?? data.application ?? {};
+    const appId = String(
+        app?.id ??
+        config?.application_id ??
+        data?.application_id ??
+        quest?.application_id ??
+        '',
+    ).trim() || null;
 
     let banner = null;
     const keys = ['hero', 'quest_bar_hero', 'game_tile', 'logotype', 'banner'];
     for (const key of keys) {
-        const raw = assets[key] || config[key];
-        if (!raw || typeof raw !== 'string') continue;
-        const asset = raw.trim();
-        if (!asset) continue;
-
-        if (asset.startsWith('http')) {
-            banner = asset;
-            break;
-        }
-        if (asset.startsWith('quests/')) {
-            banner = `https://cdn.discordapp.com/${asset}`;
-            break;
-        }
-        if (questId) {
-            banner = `https://cdn.discordapp.com/quests/${questId}/${asset}`;
+        const candidate = resolveAssetUrl(assets[key] ?? config[key], questId, appId, 'banner');
+        if (candidate && candidate.startsWith('https://')) {
+            banner = candidate;
             break;
         }
     }
 
-    const app = quest?.application || config.application || data.application || {};
-    const appId = app.id || config.application_id || data.application_id;
-    const gameTile = typeof assets.game_tile === 'string'
-        ? assets.game_tile.trim()
-        : typeof config.game_tile === 'string'
-        ? config.game_tile.trim()
-        : '';
-    const rawIcon = typeof (app.icon || config.icon || data.icon) === 'string'
-        ? (app.icon || config.icon || data.icon).trim()
-        : '';
+    const gameTileRaw = assets.game_tile ?? config.game_tile;
+    const iconRaw = app?.icon ?? config?.icon ?? data?.icon;
 
-    let thumb = null;
-    if (gameTile) {
-        if (gameTile.startsWith('http')) {
-            thumb = gameTile;
-        } else if (gameTile.startsWith('quests/')) {
-            thumb = `https://cdn.discordapp.com/${gameTile}`;
-        } else if (appId) {
-            thumb = `https://cdn.discordapp.com/app-assets/${appId}/quest-assets/${gameTile}.png`;
-        } else if (questId) {
-            thumb = `https://cdn.discordapp.com/quests/${questId}/${gameTile}`;
-        }
-    } else if (rawIcon && appId) {
-        thumb = rawIcon.startsWith('http')
-            ? rawIcon
-            : `https://cdn.discordapp.com/app-icons/${appId}/${rawIcon}.png?size=512`;
-    }
+    const thumb =
+        resolveAssetUrl(gameTileRaw, questId, appId, 'tile') ??
+        resolveAssetUrl(iconRaw, questId, appId, 'icon') ??
+        null;
 
     return { banner, thumb };
 }
