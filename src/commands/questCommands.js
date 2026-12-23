@@ -1,11 +1,8 @@
 import {
     SlashCommandBuilder,
-    ContainerBuilder,
     TextDisplayBuilder,
-    SeparatorBuilder,
-    SeparatorSpacingSize,
-    SectionBuilder,
-    ThumbnailBuilder,
+    MediaGalleryBuilder,
+    MediaGalleryItemBuilder,
     ActionRowBuilder,
     ButtonBuilder,
     ButtonStyle,
@@ -15,7 +12,6 @@ import {
     TextInputBuilder,
     TextInputStyle,
     MessageFlags,
-    Colors,
 } from 'discord.js';
 import { QuestClient } from '../quest/questClient.js';
 import { TokenStore } from '../quest/tokenStore.js';
@@ -23,16 +19,13 @@ import { enableAutoquest, disableAutoquest, isAutoquestEnabled } from '../quest/
 import { PREFIX } from '../utils/config.js';
 
 // ── Active Quest Run Tracker (per userId) ──────────────────────────────────
-const activeRuns = new Map(); // userId -> { controller: AbortController, mode: 'one' | 'all', startedAt: number }
+const activeRuns = new Map();
 
 function startUserRun(userId, mode) {
     const prev = activeRuns.get(userId);
-    if (prev) {
-        prev.controller.abort();
-    }
+    if (prev) prev.controller.abort();
     const controller = new AbortController();
-    const entry = { controller, mode, startedAt: Date.now() };
-    activeRuns.set(userId, entry);
+    activeRuns.set(userId, { controller, mode, startedAt: Date.now() });
     return controller;
 }
 
@@ -74,7 +67,75 @@ function isValidUserToken(token) {
     return token.length >= 50 && /^[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+$/.test(token);
 }
 
-// ── UI Builders (Component V2) ─────────────────────────────────────────────
+function text(content) {
+    return new TextDisplayBuilder().setContent(content);
+}
+
+function shorten(v, max = 100) {
+    return String(v ?? '').slice(0, max);
+}
+
+function progressBar(p) {
+    const pct = Math.max(0, Math.min(100, Number(p) || 0));
+    const f = Math.round(pct / 10);
+    return '█'.repeat(f) + '░'.repeat(10 - f);
+}
+
+function formatDateTag(v) {
+    if (!v) return 'N/A';
+    const d = new Date(v);
+    if (isNaN(d.getTime())) return 'N/A';
+    return `<t:${Math.floor(d.getTime() / 1000)}:d>`;
+}
+
+function formatRelativeTag(v) {
+    if (!v) return 'N/A';
+    const d = new Date(v);
+    if (isNaN(d.getTime())) return 'N/A';
+    return `<t:${Math.floor(d.getTime() / 1000)}:R>`;
+}
+
+// 🎯 OFFICIAL QUESTS CDN BANNER RESOLVER
+function getQuestBannerUrl(quest) {
+    const data = quest?.toJSON?.() ?? {};
+    const config = quest?.config ?? data.config ?? {};
+    const assets = config.assets ?? {};
+    const questId = quest?.id || data.id;
+
+    const keys = ['hero', 'quest_bar_hero', 'game_tile', 'logotype', 'banner'];
+    for (const key of keys) {
+        const raw = assets[key] || config[key];
+        if (!raw || typeof raw !== 'string') continue;
+        const asset = raw.trim();
+        if (!asset) continue;
+
+        if (asset.startsWith('http')) return asset;
+        if (asset.startsWith('quests/')) return `https://cdn.discordapp.com/${asset}`;
+        if (questId) return `https://cdn.discordapp.com/quests/${questId}/${asset}`;
+    }
+
+    const appId = quest?.application?.id || config.application?.id || data.application?.id || config.application_id;
+    const gameTile = assets.game_tile || config.game_tile;
+    if (appId && gameTile) {
+        return `https://cdn.discordapp.com/app-assets/${appId}/quest-assets/${gameTile}.png`;
+    }
+
+    return null;
+}
+
+function buildBannerComponent(quest) {
+    const bannerUrl = getQuestBannerUrl(quest);
+    if (bannerUrl && bannerUrl.startsWith('https://')) {
+        try {
+            return new MediaGalleryBuilder().addItems(
+                new MediaGalleryItemBuilder().setURL(bannerUrl),
+            );
+        } catch {}
+    }
+    return null;
+}
+
+// ── UI Builders (Plain Components V2 — No Container Accent Line) ──────────
 
 function buildLinkModal() {
     const modal = new ModalBuilder()
@@ -94,79 +155,87 @@ function buildLinkModal() {
 }
 
 function buildLinkPrompt() {
-    const c = new ContainerBuilder().setAccentColor(0xFEE75C);
-    c.addTextDisplayComponents(
-        new TextDisplayBuilder().setContent(
-            `# 🔗 Token Required\nYou need to link your Discord token before using quest commands.\n\nClick **Link Token** below — a popup will appear where you can paste your token.\n\n**How to get your token:**\n\`1.\` Open Discord in your **browser** (not the app)\n\`2.\` Press \`Ctrl+Shift+I\` → **Network** tab → filter \`XHR\`\n\`3.\` Send any message, click the request, find \`Authorization\` in headers\n\`4.\` Copy that value and paste it into the popup\n\n> ⚠️ This is your **user token**, NOT your bot token.`,
-        ),
-    );
-    c.addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true));
-    c.addActionRowComponents(
-        new ActionRowBuilder().addComponents(
-            new ButtonBuilder()
-                .setCustomId('link_prompt')
-                .setLabel('🔗 Link Token')
-                .setStyle(ButtonStyle.Primary),
-        ),
-    );
-    return { components: [c], flags: MessageFlags.IsComponentsV2 };
+    return {
+        components: [
+            text(
+                `# 🔗 Token Required\n` +
+                `You need to link your Discord token before using quest commands.\n\n` +
+                `Click **Link Token** below — a popup will appear where you can paste your token.\n\n` +
+                `**How to get your token:**\n` +
+                `\`1.\` Open Discord in your **browser** (not the app)\n` +
+                `\`2.\` Press \`Ctrl+Shift+I\` → **Network** tab → filter \`XHR\`\n` +
+                `\`3.\` Send any message, click the request, find \`Authorization\` in headers\n` +
+                `\`4.\` Copy that value and paste it into the popup\n\n` +
+                `> ⚠️ This is your **user token**, NOT your bot token.`,
+            ),
+            new ActionRowBuilder().addComponents(
+                new ButtonBuilder()
+                    .setCustomId('link_prompt')
+                    .setLabel('🔗 Link Token')
+                    .setStyle(ButtonStyle.Primary),
+            ),
+        ],
+        flags: MessageFlags.IsComponentsV2,
+    };
 }
 
 function buildNoQuestsCard() {
-    const c = new ContainerBuilder().setAccentColor(0x4F545C);
-    c.addTextDisplayComponents(
-        new TextDisplayBuilder().setContent(
-            `# 🔍 No Quests Available\nThere are no active, uncompleted quests on your account right now.`,
-        ),
-    );
-    return { components: [c], flags: MessageFlags.IsComponentsV2 };
+    return {
+        components: [
+            text(
+                `# 🔍 No Quests Available\n\n` +
+                `📑 There are no active, uncompleted quests on your account right now.\n\n` +
+                `⚙️ New quests drop periodically — check back later!\n\n` +
+                `-# 🔔 Use \`${PREFIX}autoquest\` to auto-complete quests when they drop`,
+            ),
+        ],
+        flags: MessageFlags.IsComponentsV2,
+    };
 }
 
 function buildExpiredTokenCard() {
-    const c = new ContainerBuilder().setAccentColor(0xED4245);
-    c.addTextDisplayComponents(
-        new TextDisplayBuilder().setContent(
-            `# ❌ Token Expired\nYour saved token was rejected by Discord — it has likely expired.\n\n**Your token has been removed.** Re-link with \`/link\` or \`${PREFIX}link\`.`,
-        ),
-    );
-    return { components: [c], flags: MessageFlags.IsComponentsV2 };
+    return {
+        components: [
+            text(
+                `# ❌ Token Expired\n` +
+                `Your saved token was rejected by Discord — it has likely expired.\n\n` +
+                `**Your token has been removed.** Re-link with \`/link\` or \`${PREFIX}link\`.`,
+            ),
+        ],
+        flags: MessageFlags.IsComponentsV2,
+    };
 }
 
 function buildErrorCard(err) {
     const msg = err?.message ?? String(err);
     const is401 = msg.includes('401');
-    const c = new ContainerBuilder().setAccentColor(0xED4245);
-    c.addTextDisplayComponents(
-        new TextDisplayBuilder().setContent(
-            is401
-                ? `# ❌ Invalid or Expired Token\nRe-link your token with \`${PREFIX}link\`.`
-                : `# ❌ Error\n${msg.slice(0, 800)}`,
-        ),
-    );
-    return { components: [c], flags: MessageFlags.IsComponentsV2 };
+    return {
+        components: [
+            text(
+                is401
+                    ? `# ❌ Invalid or Expired Token\nRe-link your token with \`${PREFIX}link\`.`
+                    : `# ❌ Error\n${msg.slice(0, 800)}`,
+            ),
+        ],
+        flags: MessageFlags.IsComponentsV2,
+    };
 }
 
 function buildQuestSelectCard(quests) {
     const ICONS = {
-        PLAY_ON_DESKTOP: '🖥️', WATCH_VIDEO: '🎬', STREAM_ON_DESKTOP: '📺',
-        PLAY_ACTIVITY: '🎮', WATCH_VIDEO_ON_MOBILE: '📱',
+        PLAY_ON_DESKTOP: '🖥️',
+        WATCH_VIDEO: '🎬',
+        STREAM_ON_DESKTOP: '📺',
+        PLAY_ACTIVITY: '🎮',
+        WATCH_VIDEO_ON_MOBILE: '📱',
     };
 
     const lines = quests.map((q, i) => {
         const tasks = (q.config.task_config ?? q.config.task_config_v2)?.tasks ?? {};
         const taskKey = Object.keys(tasks)[0] ?? '';
         const icon = ICONS[taskKey] ?? '⚙️';
-        const exp = Math.floor(new Date(q.config.expires_at).getTime() / 1000);
-        return `**${i + 1}.** ${icon} **${q.config.messages.quest_name}**\n> *${q.config.messages.game_title}*  •  Expires <t:${exp}:R>`;
+        return `**${i + 1}.** ${icon} **${q.config.messages.quest_name}**\n> *${q.config.messages.game_title}*  •  Expires ${formatRelativeTag(q.config.expires_at)}`;
     }).join('\n\n');
-
-    const c = new ContainerBuilder().setAccentColor(0x5865F2);
-    c.addTextDisplayComponents(
-        new TextDisplayBuilder().setContent(
-            `# 🎮 ${quests.length} Quest${quests.length !== 1 ? 's' : ''} Available\n${lines}\n\n*Use the dropdown below to pick one.*`,
-        ),
-    );
-    c.addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true));
 
     const menu = new StringSelectMenuBuilder()
         .setCustomId(`quest_select_${Date.now()}`)
@@ -176,24 +245,63 @@ function buildQuestSelectCard(quests) {
                 const tasks = (q.config.task_config ?? q.config.task_config_v2)?.tasks ?? {};
                 const taskKey = Object.keys(tasks)[0] ?? '';
                 return {
-                    label: q.config.messages.quest_name.slice(0, 100),
-                    description: q.config.messages.game_title.slice(0, 100),
-                    value: q.id,
+                    label: shorten(`${q.config.messages.game_title}: ${q.config.messages.quest_name}`, 95),
+                    description: shorten(q.config.messages.game_title, 100),
+                    value: String(q.id),
                     emoji: ICONS[taskKey] ?? '⚙️',
                 };
             }),
         );
 
-    c.addActionRowComponents(new ActionRowBuilder().addComponents(menu));
-    return { components: [c], flags: MessageFlags.IsComponentsV2 };
+    const previewBanner = buildBannerComponent(quests[0]);
+    const components = [
+        text(`# 🎮 ${quests.length} Quest${quests.length !== 1 ? 's' : ''} Available\n${lines}\n\n*Use the dropdown below to pick one.*`),
+    ];
+    if (previewBanner) components.push(previewBanner);
+    components.push(new ActionRowBuilder().addComponents(menu));
+
+    return { components, flags: MessageFlags.IsComponentsV2 };
 }
 
-function buildQuestInfoCard(quest, phase, claimed = 0, failReason = '') {
-    const cfg = quest.config;
-    const msgs = cfg.messages;
-    const appId = cfg.application.id;
+function buildQuestPanelCard(quest, phase, claimed = 0, failReason = '') {
+    const cfg = quest.config ?? {};
+    const msgs = cfg.messages ?? {};
+    const gameTitle = msgs.game_title || cfg.application?.name || 'Unknown Game';
+    const publisher = msgs.game_publisher || 'Unknown Publisher';
+    const questName = msgs.quest_name || 'Discord Quest';
 
-    const thumbUrl = `https://cdn.discordapp.com/app-assets/${appId}/quest-assets/${cfg.assets.game_tile}.png`;
+    const rewardsList = cfg.rewards_config?.rewards ?? [];
+    const rewardTexts = rewardsList.map((r) => {
+        const rName = r.messages?.name || 'Reward';
+        if (r.orb_quantity) return `${r.orb_quantity} Orbs`;
+        if (r.quantity) return `${r.quantity}d Nitro`;
+        return rName;
+    });
+    const rewardSummary = rewardTexts.length ? rewardTexts.join(', ') : 'Exclusive Reward';
+
+    const pct = phase === 'done' ? 100 : 0;
+    const statusLabel = phase === 'done'
+        ? '✅ Quest Complete!'
+        : phase === 'stopped'
+        ? '🛑 Quest Stopped'
+        : phase === 'failed'
+        ? '❌ Quest Failed'
+        : '⚙️ Solving Quest...';
+
+    let info = `# 🛠️ ${gameTitle}\n`;
+    info += `### ✨ Quest Overview\n`;
+    info += `🎁 **Reward:** ${rewardSummary} ✨\n`;
+    info += `🟢 **Game:** ${gameTitle}\n`;
+    info += `📋 **Publisher:** ${publisher}\n`;
+    info += `📅 **Enrolled At:** ${formatDateTag(quest.userStatus?.enrolled_at)}\n`;
+    info += `➡️ **Expires At:** ${formatDateTag(cfg.expires_at)} (${formatRelativeTag(cfg.expires_at)})\n\n`;
+    info += `### 📊 Live Progress\n`;
+    info += `**Status:** ${statusLabel}\n`;
+    info += `**Progress:** \`${pct}%\` \`${progressBar(pct)}\`\n`;
+
+    if (phase === 'failed' && failReason) {
+        info += `\`\`\`prolog\n${failReason.slice(0, 300)}\n\`\`\`\n`;
+    }
 
     const TASK_META = {
         PLAY_ON_DESKTOP:       { icon: '🖥️', label: 'Play on Desktop' },
@@ -204,78 +312,41 @@ function buildQuestInfoCard(quest, phase, claimed = 0, failReason = '') {
     };
 
     const taskLines = Object.entries((cfg.task_config ?? cfg.task_config_v2)?.tasks ?? {}).map(([type, task]) => {
-        const meta = TASK_META[type] ?? { icon: '⚙️', label: type };
+        const meta = TASK_META[type] ?? { icon: '⚙️', label: type.replace(/_/g, ' ') };
         let dur = '';
         if (type === 'PLAY_ON_DESKTOP' || type === 'STREAM_ON_DESKTOP') {
-            dur = `  •  **${Math.ceil(task.target / 60)} min**`;
+            dur = ` for **${Math.ceil((task.target || 900) / 60)} min**`;
         } else if (type === 'WATCH_VIDEO' || type === 'WATCH_VIDEO_ON_MOBILE') {
-            const s = task.target;
-            dur = s >= 60 ? `  •  **${Math.ceil(s / 60)} min**` : `  •  **${s}s**`;
+            const s = task.target || 0;
+            dur = s >= 60 ? ` for **${Math.ceil(s / 60)} min**` : ` for **${s}s**`;
         }
         return `${meta.icon} ${meta.label}${dur}${phase === 'done' ? '  ✅' : ''}`;
     });
 
-    const rewardLines = cfg.rewards_config.rewards.map((r) => {
-        let line = `**${r.messages.name}**`;
-        if (r.orb_quantity) line += `  ✦ *(${r.orb_quantity} Orbs)*`;
-        else if (r.quantity) line += `  *(${r.quantity}d Nitro)*`;
-        return line;
-    });
+    info += `\n### 📋 Tasks Required:\n${taskLines.join('\n') || '*Unknown task*'}`;
 
-    const expiresEpoch = Math.floor(new Date(cfg.expires_at).getTime() / 1000);
-    const daysLeft = Math.max(0, Math.ceil((new Date(cfg.expires_at).getTime() - Date.now()) / 86400000));
+    if (phase === 'done' && claimed > 0) {
+        info += `\n\n-# 🎁 ${claimed} reward(s) claimed`;
+    } else if (phase === 'starting') {
+        info += `\n\n-# Use \`${PREFIX}stop\` to cancel`;
+    } else if (phase === 'stopped') {
+        info += `\n\n-# Cancelled via \`${PREFIX}stop\``;
+    }
 
-    const PHASE = {
-        starting: { color: 0x5865F2, title: '⚙️  Solving Quest...', bar: '`░░░░░░░░░░`  **0%**  —  *Working on it...*' },
-        done:     { color: 0x57F287, title: '✅  Quest Complete!',   bar: '`██████████`  **100%**' },
-        stopped:  { color: 0xFEE75C, title: '🛑  Quest Stopped',     bar: '`▒▒▒▒▒▒▒▒▒▒`  **Stopped by user**' },
-        failed:   { color: 0xED4245, title: '❌  Quest Failed',      bar: '' },
-    };
+    const components = [text(info)];
+    const banner = buildBannerComponent(quest);
+    if (banner) components.push(banner);
 
-    const p = PHASE[phase] ?? PHASE.failed;
-    const progressText = phase === 'failed' && failReason
-        ? `\`░░░░░░░░░░\`  **0%**\n\`\`\`\n${failReason.slice(0, 300)}\n\`\`\``
-        : p.bar;
-
-    const footerNote = phase === 'done' && claimed > 0
-        ? `-# 🎁 ${claimed} reward(s) claimed`
-        : phase === 'starting'
-        ? `-# Quest Bot  •  Use ${PREFIX}stop to cancel`
-        : phase === 'stopped'
-        ? `-# Cancelled via ${PREFIX}stop`
-        : phase === 'failed'
-        ? `-# Requires manual completion in the Discord app`
-        : '';
-
-    const c = new ContainerBuilder().setAccentColor(p.color);
-
-    c.addSectionComponents(
-        new SectionBuilder()
-            .addTextDisplayComponents(
-                new TextDisplayBuilder().setContent(
-                    `# ${p.title}\n### ${msgs.quest_name}\n*${msgs.game_title}*  •  ${msgs.game_publisher}`,
-                ),
-            )
-            .setThumbnailAccessory(new ThumbnailBuilder().setURL(thumbUrl)),
-    );
-
-    c.addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true));
-
-    c.addTextDisplayComponents(
-        new TextDisplayBuilder().setContent(
-            `📋 **Task**\n${taskLines.join('\n') || '*Unknown task*'}\n\n` +
-            `📅 **Expires**  <t:${expiresEpoch}:R>  *(${daysLeft}d left)*\n\n` +
-            `📊 **Progress**\n${progressText || '`░░░░░░░░░░`  0%'}\n\n` +
-            `🎁 **Reward**\n${rewardLines.join('\n') || '*No rewards listed*'}`,
+    components.push(
+        new ActionRowBuilder().addComponents(
+            new ButtonBuilder()
+                .setLabel(`View ${gameTitle} Quest on Discord`)
+                .setStyle(ButtonStyle.Link)
+                .setURL(`https://discord.com/quests/${quest.id}`),
         ),
     );
 
-    if (footerNote) {
-        c.addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true));
-        c.addTextDisplayComponents(new TextDisplayBuilder().setContent(footerNote));
-    }
-
-    return { components: [c], flags: MessageFlags.IsComponentsV2 };
+    return { components, flags: MessageFlags.IsComponentsV2 };
 }
 
 // ── Quest Runners ──────────────────────────────────────────────────────────
@@ -307,46 +378,46 @@ async function runQuestOne(userId, tokenStore, send) {
             await interaction.deferUpdate();
             selectedId = interaction.values[0];
         } catch {
-            const c = new ContainerBuilder().setAccentColor(0xED4245);
-            c.addTextDisplayComponents(new TextDisplayBuilder().setContent(`# ⏱️ Timed Out\nNo quest was selected within 60 seconds. Run \`${PREFIX}quest\` again.`));
-            await selMsg.edit({ components: [c], flags: MessageFlags.IsComponentsV2 });
+            await selMsg.edit({
+                components: [text(`# ⏱️ Timed Out\nNo quest was selected within 60 seconds. Run \`${PREFIX}quest\` again.`)],
+                flags: MessageFlags.IsComponentsV2,
+            });
             return false;
         }
+
+        const quest = valid.find((q) => String(q.id) === String(selectedId)) ?? valid[0];
 
         if (signal.aborted) {
-            await selMsg.edit(buildQuestInfoCard(valid.find((q) => q.id === selectedId) ?? valid[0], 'stopped')).catch(() => {});
+            await selMsg.edit(buildQuestPanelCard(quest, 'stopped')).catch(() => {});
             return false;
         }
 
-        await selMsg.edit({ components: [], flags: MessageFlags.IsComponentsV2 });
-
-        const quest = valid.find((q) => q.id === selectedId);
-        const progressMsg = await send(buildQuestInfoCard(quest, 'starting'));
+        await selMsg.edit(buildQuestPanelCard(quest, 'starting')).catch(() => {});
 
         const logs = [];
         const log = (m) => { console.log(m); logs.push(m); };
         const questDone = await manager.doingQuest(quest, log, signal);
 
         if (signal.aborted) {
-            await progressMsg.edit(buildQuestInfoCard(quest, 'stopped')).catch(() => {});
+            await selMsg.edit(buildQuestPanelCard(quest, 'stopped')).catch(() => {});
             return false;
         }
 
         if (!questDone) {
             const failReason = logs.filter((l) => l.startsWith('[FAIL]')).slice(-2).join('\n') || logs.slice(-3).join('\n') || 'Could not be completed automatically.';
-            await progressMsg.edit(buildQuestInfoCard(quest, 'failed', 0, failReason));
+            await selMsg.edit(buildQuestPanelCard(quest, 'failed', 0, failReason)).catch(() => {});
             return false;
         }
 
         const claimed = await manager.claimRewards(log).catch(() => 0);
-        await progressMsg.edit(buildQuestInfoCard(quest, 'done', claimed));
+        await selMsg.edit(buildQuestPanelCard(quest, 'done', claimed)).catch(() => {});
         return true;
-
     } catch (err) {
         if (signal.aborted || err?.name === 'AbortError') return false;
         const msg = err?.message ?? String(err);
         if (msg.includes('401') && tokenStore.has(userId)) {
-            tokenStore.remove(userId); disableAutoquest(userId);
+            tokenStore.remove(userId);
+            disableAutoquest(userId);
             await send(buildExpiredTokenCard()).catch(() => {});
         } else {
             await send(buildErrorCard(err)).catch(() => {});
@@ -372,7 +443,7 @@ async function runQuestAll(userId, tokenStore, send) {
         const valid = manager.filterQuestsValid();
         if (valid.length === 0) { await send(buildNoQuestsCard()); return false; }
 
-        const progressMsgs = await Promise.all(valid.map((q) => send(buildQuestInfoCard(q, 'starting'))));
+        const progressMsgs = await Promise.all(valid.map((q) => send(buildQuestPanelCard(q, 'starting'))));
 
         const questLogs = valid.map(() => []);
         const questResults = await Promise.allSettled(
@@ -384,7 +455,7 @@ async function runQuestAll(userId, tokenStore, send) {
 
         if (signal.aborted) {
             await Promise.allSettled(
-                valid.map((q, idx) => progressMsgs[idx].edit(buildQuestInfoCard(q, 'stopped'))),
+                valid.map((q, idx) => progressMsgs[idx].edit(buildQuestPanelCard(q, 'stopped'))),
             );
             return false;
         }
@@ -398,13 +469,14 @@ async function runQuestAll(userId, tokenStore, send) {
             const reason = questResults[idx].status === 'rejected'
                 ? questResults[idx].reason?.message ?? 'Unknown error'
                 : failLogs.slice(-2).join('\n') || questLogs[idx].slice(-3).join('\n') || 'Could not be completed automatically.';
-            return progressMsgs[idx].edit(buildQuestInfoCard(q, 'failed', 0, reason));
+            return progressMsgs[idx].edit(buildQuestPanelCard(q, 'failed', 0, reason));
         }));
 
         if (completed.length === 0) {
-            const c = new ContainerBuilder().setAccentColor(0xFEE75C);
-            c.addTextDisplayComponents(new TextDisplayBuilder().setContent(`# ⚠️ No Quests Auto-Completed\nAll quests require manual completion via the Discord desktop or mobile app.`));
-            await send({ components: [c], flags: MessageFlags.IsComponentsV2 });
+            await send({
+                components: [text(`# ⚠️ No Quests Auto-Completed\nAll quests require manual completion via the Discord desktop or mobile app.`)],
+                flags: MessageFlags.IsComponentsV2,
+            });
             return false;
         }
 
@@ -413,15 +485,15 @@ async function runQuestAll(userId, tokenStore, send) {
 
         await Promise.allSettled(completed.map((q, i) => {
             const idx = valid.indexOf(q);
-            return progressMsgs[idx].edit(buildQuestInfoCard(q, 'done', i === 0 ? claimed : claimedPer));
+            return progressMsgs[idx].edit(buildQuestPanelCard(q, 'done', i === 0 ? claimed : claimedPer));
         }));
         return true;
-
     } catch (err) {
         if (signal.aborted || err?.name === 'AbortError') return false;
         const msg = err?.message ?? String(err);
         if (msg.includes('401') && tokenStore.has(userId)) {
-            tokenStore.remove(userId); disableAutoquest(userId);
+            tokenStore.remove(userId);
+            disableAutoquest(userId);
             await send(buildExpiredTokenCard()).catch(() => {});
         } else {
             await send(buildErrorCard(err)).catch(() => {});
@@ -451,63 +523,52 @@ async function runQuestList(userId, tokenStore, send) {
         };
 
         for (const q of all.slice(0, 10)) {
-            const cfg = q.config;
-            const msgs = cfg.messages;
-            const appId = cfg.application.id;
-            const thumbUrl = `https://cdn.discordapp.com/app-assets/${appId}/quest-assets/${cfg.assets.game_tile}.png`;
-            const expiresEpoch = Math.floor(new Date(cfg.expires_at).getTime() / 1000);
-            const daysLeft = Math.max(0, Math.ceil((new Date(cfg.expires_at).getTime() - Date.now()) / 86400000));
-
-            const st = q.isCompleted() ? { color: 0x57F287, icon: '✅', label: 'Completed' }
-                : q.isExpired()        ? { color: 0xED4245, icon: '🔴', label: 'Expired' }
-                : q.isEnrolledQuest()  ? { color: 0xFEE75C, icon: '⏳', label: 'In Progress' }
-                :                        { color: 0x5865F2, icon: '🔵', label: 'Available' };
+            const cfg = q.config ?? {};
+            const msgs = cfg.messages ?? {};
+            const stLabel = q.isCompleted() ? '✅ Completed'
+                : q.isExpired()        ? '🔴 Expired'
+                : q.isEnrolledQuest()  ? '⏳ In Progress'
+                :                        '🔵 Available';
 
             const taskLines = Object.entries((cfg.task_config ?? cfg.task_config_v2)?.tasks ?? {}).map(([type, task]) => {
-                const meta = TASK_META[type] ?? { icon: '⚙️', label: type };
+                const meta = TASK_META[type] ?? { icon: '⚙️', label: type.replace(/_/g, ' ') };
                 let dur = '';
-                if (type === 'PLAY_ON_DESKTOP' || type === 'STREAM_ON_DESKTOP') dur = `  •  **${Math.ceil(task.target / 60)} min**`;
+                if (type === 'PLAY_ON_DESKTOP' || type === 'STREAM_ON_DESKTOP') dur = `  •  **${Math.ceil((task.target || 0) / 60)} min**`;
                 else if (type === 'WATCH_VIDEO' || type === 'WATCH_VIDEO_ON_MOBILE') {
-                    const s = task.target;
+                    const s = task.target || 0;
                     dur = s >= 60 ? `  •  **${Math.ceil(s / 60)} min**` : `  •  **${s}s**`;
                 }
                 return `${meta.icon} ${meta.label}${dur}`;
             });
 
-            const rewardLines = cfg.rewards_config.rewards.map((r) => {
-                let line = `**${r.messages.name}**`;
+            const rewardLines = (cfg.rewards_config?.rewards ?? []).map((r) => {
+                let line = `**${r.messages?.name || 'Reward'}**`;
                 if (r.orb_quantity) line += `  ✦ *(${r.orb_quantity} Orbs)*`;
                 else if (r.quantity) line += `  *(${r.quantity}d Nitro)*`;
                 return line;
             });
 
-            const c = new ContainerBuilder().setAccentColor(st.color);
-            c.addSectionComponents(
-                new SectionBuilder()
-                    .addTextDisplayComponents(
-                        new TextDisplayBuilder().setContent(
-                            `# ${st.icon}  ${msgs.quest_name}\n*${msgs.game_title}*  •  ${msgs.game_publisher}`,
-                        ),
-                    )
-                    .setThumbnailAccessory(new ThumbnailBuilder().setURL(thumbUrl)),
-            );
-            c.addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true));
-            c.addTextDisplayComponents(
-                new TextDisplayBuilder().setContent(
-                    `📊 **Status:** ${st.label}   📅 **Expires:** <t:${expiresEpoch}:R> *(${daysLeft}d)*\n\n` +
+            const components = [
+                text(
+                    `# ${stLabel} — ${msgs.quest_name || 'Discord Quest'}\n` +
+                    `*${msgs.game_title || 'Unknown Game'}*  •  ${msgs.game_publisher || 'Unknown Publisher'}\n\n` +
+                    `📅 **Expires:** ${formatRelativeTag(cfg.expires_at)} (${formatDateTag(cfg.expires_at)})\n\n` +
                     `📋 **Task**\n${taskLines.join('\n') || '*Unknown*'}\n\n` +
                     `🎁 **Reward**\n${rewardLines.join('\n') || '*No rewards listed*'}`,
                 ),
-            );
-            await send({ components: [c], flags: MessageFlags.IsComponentsV2 });
+            ];
+            const banner = buildBannerComponent(q);
+            if (banner) components.push(banner);
+
+            await send({ components, flags: MessageFlags.IsComponentsV2 });
         }
 
         if (all.length > 10) {
-            const c = new ContainerBuilder().setAccentColor(0x4F545C);
-            c.addTextDisplayComponents(new TextDisplayBuilder().setContent(`-# …and **${all.length - 10}** more quest(s) not shown.`));
-            await send({ components: [c], flags: MessageFlags.IsComponentsV2 });
+            await send({
+                components: [text(`-# …and **${all.length - 10}** more quest(s) not shown.`)],
+                flags: MessageFlags.IsComponentsV2,
+            });
         }
-
     } catch (err) {
         await send(buildErrorCard(err)).catch(() => {});
     }
@@ -515,15 +576,16 @@ async function runQuestList(userId, tokenStore, send) {
 
 async function runStop(userId, replyFn) {
     const stopped = stopUserRun(userId);
-    const c = new ContainerBuilder().setAccentColor(stopped ? 0x57F287 : 0x4F545C);
-    c.addTextDisplayComponents(
-        new TextDisplayBuilder().setContent(
-            stopped
-                ? `# 🛑 Quest Run Stopped\nYour active quest task has been stopped.\n\nUse \`${PREFIX}quest\` or \`${PREFIX}q\` whenever you want to start again.`
-                : `# ℹ️ Nothing Running\nYou don't have an active quest run right now.`,
-        ),
-    );
-    await replyFn({ components: [c], flags: MessageFlags.IsComponentsV2 });
+    await replyFn({
+        components: [
+            text(
+                stopped
+                    ? `# 🛑 Quest Run Stopped\nYour active quest task has been stopped.\n\nUse \`${PREFIX}quest\` or \`${PREFIX}q\` whenever you want to start again.`
+                    : `# ℹ️ Nothing Running\nYou don't have an active quest run right now.`,
+            ),
+        ],
+        flags: MessageFlags.IsComponentsV2,
+    });
 }
 
 async function runStatus(userId, tokenStore, replyFn) {
@@ -552,31 +614,31 @@ async function runStatus(userId, tokenStore, replyFn) {
     }
 
     const runStatusText = activeRun
-        ? `⚙️ Running (\`${activeRun.mode === 'all' ? 'questall' : 'quest'}\`) • Started <t:${Math.floor(activeRun.startedAt / 1000)}:R>`
+        ? `⚙️ Running (\`${activeRun.mode === 'all' ? 'questall' : 'quest'}\`) • Started ${formatRelativeTag(activeRun.startedAt)}`
         : '⚪ Idle';
 
-    const autoStatusText = autoOn ? '🟢 Enabled' : '⚪ Disabled';
-
-    const c = new ContainerBuilder().setAccentColor(activeRun ? 0x5865F2 : 0x57F287);
-    c.addTextDisplayComponents(
-        new TextDisplayBuilder().setContent(
-            `# 📊 Bot & Quest Status\n` +
-            `🔑 **Token:** ${tokenStatus}\n` +
-            `🤖 **Auto-Quest:** ${autoStatusText}\n` +
-            `▶️ **Active Task:** ${runStatusText}\n\n` +
-            `-# Shortcuts: \`${PREFIX}s\` = status • \`${PREFIX}q\` = questall • \`${PREFIX}stop\` = stop`,
-        ),
-    );
-    await replyFn({ components: [c], flags: MessageFlags.IsComponentsV2 });
+    await replyFn({
+        components: [
+            text(
+                `# 📊 Bot & Quest Status\n` +
+                `🔑 **Token:** ${tokenStatus}\n` +
+                `🤖 **Auto-Quest:** ${autoOn ? '🟢 Enabled' : '⚪ Disabled'}\n` +
+                `▶️ **Active Task:** ${runStatusText}\n\n` +
+                `-# Shortcuts: \`${PREFIX}s\` = status • \`${PREFIX}q\` = questall • \`${PREFIX}stop\` = stop`,
+            ),
+        ],
+        flags: MessageFlags.IsComponentsV2,
+    });
 }
 
 async function runTokenCheck(userId, tokenStore, replyFn) {
     const token = tokenStore.get(userId);
 
     if (!token) {
-        const c = new ContainerBuilder().setAccentColor(0xFEE75C);
-        c.addTextDisplayComponents(new TextDisplayBuilder().setContent(`# No Token Saved\nYou don't have a saved token. Use \`${PREFIX}link\` to save one.`));
-        await replyFn({ components: [c], flags: MessageFlags.IsComponentsV2 });
+        await replyFn({
+            components: [text(`# No Token Saved\nYou don't have a saved token. Use \`${PREFIX}link\` to save one.`)],
+            flags: MessageFlags.IsComponentsV2,
+        });
         return;
     }
 
@@ -590,40 +652,44 @@ async function runTokenCheck(userId, tokenStore, replyFn) {
         }
     } catch { valid = false; }
 
-    const c = new ContainerBuilder().setAccentColor(valid ? 0x57F287 : 0xED4245);
-    c.addTextDisplayComponents(
-        new TextDisplayBuilder().setContent(
-            valid
-                ? `# ✅ Token is Valid\nLinked as **"${accountName}"**.\n\nYour saved token is working correctly.`
-                : `# ❌ Token Invalid or Expired\nYour saved token was rejected by Discord.\nUse \`${PREFIX}unlink\` then \`${PREFIX}link\` to save a fresh token.`,
-        ),
-    );
-    await replyFn({ components: [c], flags: MessageFlags.IsComponentsV2 });
+    await replyFn({
+        components: [
+            text(
+                valid
+                    ? `# ✅ Token is Valid\nLinked as **"${accountName}"**.\n\nYour saved token is working correctly.`
+                    : `# ❌ Token Invalid or Expired\nYour saved token was rejected by Discord.\nUse \`${PREFIX}unlink\` then \`${PREFIX}link\` to save a fresh token.`,
+            ),
+        ],
+        flags: MessageFlags.IsComponentsV2,
+    });
     if (!valid) tokenStore.remove(userId);
 }
 
 async function runAutoquestToggle(userId, tokenStore, replyFn) {
     if (isAutoquestEnabled(userId)) {
         disableAutoquest(userId);
-        const c = new ContainerBuilder().setAccentColor(0xFEE75C);
-        c.addTextDisplayComponents(new TextDisplayBuilder().setContent(`# 🤖 Auto-Quest Disabled\nI'll no longer auto-run new quests for you.\nUse \`${PREFIX}autoquest\` again to turn it back on.`));
-        await replyFn({ components: [c], flags: MessageFlags.IsComponentsV2 });
+        await replyFn({
+            components: [text(`# 🤖 Auto-Quest Disabled\nI'll no longer auto-run new quests for you.\nUse \`${PREFIX}autoquest\` again to turn it back on.`)],
+            flags: MessageFlags.IsComponentsV2,
+        });
         return;
     }
     if (!tokenStore.has(userId)) {
-        const c = new ContainerBuilder().setAccentColor(0xED4245);
-        c.addTextDisplayComponents(new TextDisplayBuilder().setContent(`# ❌ No Saved Token\nAuto-Quest needs your Discord user token.\n\n**Use \`${PREFIX}link\` first**, then run \`${PREFIX}autoquest\` again.`));
-        await replyFn({ components: [c], flags: MessageFlags.IsComponentsV2 });
+        await replyFn({
+            components: [text(`# ❌ No Saved Token\nAuto-Quest needs your Discord user token.\n\n**Use \`${PREFIX}link\` first**, then run \`${PREFIX}autoquest\` again.`)],
+            flags: MessageFlags.IsComponentsV2,
+        });
         return;
     }
     enableAutoquest(userId);
-    const c = new ContainerBuilder().setAccentColor(0x57F287);
-    c.addTextDisplayComponents(
-        new TextDisplayBuilder().setContent(
-            `# 🤖 Auto-Quest Enabled!\nEvery new Discord quest that drops will be **auto-completed for you** in the background.\n\nI'll DM you a summary once each quest finishes.\n\nUse \`${PREFIX}autoquest\` again to turn this off.\n\n-# Keep your saved token fresh with \`${PREFIX}tokencheck\`.`,
-        ),
-    );
-    await replyFn({ components: [c], flags: MessageFlags.IsComponentsV2 });
+    await replyFn({
+        components: [
+            text(
+                `# 🤖 Auto-Quest Enabled!\nEvery new Discord quest that drops will be **auto-completed for you** in the background.\n\nI'll DM you a summary once each quest finishes.\n\nUse \`${PREFIX}autoquest\` again to turn this off.\n\n-# Keep your saved token fresh with \`${PREFIX}tokencheck\`.`,
+            ),
+        ],
+        flags: MessageFlags.IsComponentsV2,
+    });
 }
 
 // ── Slash + Prefix exports ─────────────────────────────────────────────────
@@ -632,9 +698,8 @@ export const questCmd = {
     data: new SlashCommandBuilder().setName('quest').setDescription('Pick and complete one Discord quest'),
     prefix: 'quest',
     async execute(interaction, client) {
-        const ts = client.tokenStore;
         await interaction.deferReply();
-        await runQuestOne(interaction.user.id, ts, (opts) => interaction.followUp(opts));
+        await runQuestOne(interaction.user.id, client.tokenStore, (opts) => interaction.followUp(opts));
     },
     async prefixExecute(message, _args, client) {
         await runQuestOne(message.author.id, client.tokenStore, (opts) => message.channel.send(opts));
@@ -756,11 +821,10 @@ export const linkCmd = {
             };
 
             if (!isValidUserToken(token)) {
-                await sendDM((() => {
-                    const c = new ContainerBuilder().setAccentColor(0xED4245);
-                    c.addTextDisplayComponents(new TextDisplayBuilder().setContent(`# ❌ Invalid Token Format\nThat doesn't look like a valid Discord token. Copy the **Authorization** header value exactly.`));
-                    return { components: [c], flags: MessageFlags.IsComponentsV2 };
-                })());
+                await sendDM({
+                    components: [text(`# ❌ Invalid Token Format\nThat doesn't look like a valid Discord token. Copy the **Authorization** header value exactly.`)],
+                    flags: MessageFlags.IsComponentsV2,
+                });
                 return;
             }
 
@@ -775,22 +839,22 @@ export const linkCmd = {
             } catch {}
 
             if (!verifyOk) {
-                await sendDM((() => {
-                    const c = new ContainerBuilder().setAccentColor(0xED4245);
-                    c.addTextDisplayComponents(new TextDisplayBuilder().setContent(`# ❌ Token Rejected by Discord\nMake sure you copied the \`Authorization\` header and try again.`));
-                    return { components: [c], flags: MessageFlags.IsComponentsV2 };
-                })());
+                await sendDM({
+                    components: [text(`# ❌ Token Rejected by Discord\nMake sure you copied the \`Authorization\` header and try again.`)],
+                    flags: MessageFlags.IsComponentsV2,
+                });
                 return;
             }
 
             ts.save(message.author.id, token);
-            const c = new ContainerBuilder().setAccentColor(0x57F287);
-            c.addTextDisplayComponents(
-                new TextDisplayBuilder().setContent(
-                    `# ✅ Token Linked!\nLinked as **"${accountName}"**.\n\nYou can now use \`${PREFIX}quest\`, \`${PREFIX}questall\` (\`${PREFIX}q\`), and \`${PREFIX}questlist\`.\nTo remove it, use \`${PREFIX}unlink\`.`,
-                ),
-            );
-            await sendDM({ components: [c], flags: MessageFlags.IsComponentsV2 });
+            await sendDM({
+                components: [
+                    text(
+                        `# ✅ Token Linked!\nLinked as **"${accountName}"**.\n\nYou can now use \`${PREFIX}quest\`, \`${PREFIX}questall\` (\`${PREFIX}q\`), and \`${PREFIX}questlist\`.\nTo remove it, use \`${PREFIX}unlink\`.`,
+                    ),
+                ],
+                flags: MessageFlags.IsComponentsV2,
+            });
             return;
         }
 
@@ -803,35 +867,35 @@ export const unlinkCmd = {
     prefix: 'unlink',
 
     async execute(interaction, client) {
-        const ts = client.tokenStore;
         stopUserRun(interaction.user.id);
-        const removed = ts.remove(interaction.user.id);
+        const removed = client.tokenStore.remove(interaction.user.id);
         disableAutoquest(interaction.user.id);
-        const c = new ContainerBuilder().setAccentColor(removed ? 0xFEE75C : 0x4F545C);
-        c.addTextDisplayComponents(
-            new TextDisplayBuilder().setContent(
-                removed
-                    ? `# 🔓 Token Unlinked\nYour saved token has been removed.`
-                    : `# No Token Saved\nYou don't have a saved token.`,
-            ),
-        );
-        await interaction.reply({ components: [c], flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral });
+        await interaction.reply({
+            components: [
+                text(
+                    removed
+                        ? `# 🔓 Token Unlinked\nYour saved token has been removed.`
+                        : `# No Token Saved\nYou don't have a saved token.`,
+                ),
+            ],
+            flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral,
+        });
     },
 
     async prefixExecute(message, _args, client) {
-        const ts = client.tokenStore;
         stopUserRun(message.author.id);
-        const removed = ts.remove(message.author.id);
+        const removed = client.tokenStore.remove(message.author.id);
         disableAutoquest(message.author.id);
-        const c = new ContainerBuilder().setAccentColor(removed ? 0xFEE75C : 0x4F545C);
-        c.addTextDisplayComponents(
-            new TextDisplayBuilder().setContent(
-                removed
-                    ? `# 🔓 Token Unlinked\nYour saved token has been removed.`
-                    : `# No Token Saved\nYou don't have a saved token.`,
-            ),
-        );
-        await message.reply({ components: [c], flags: MessageFlags.IsComponentsV2 });
+        await message.reply({
+            components: [
+                text(
+                    removed
+                        ? `# 🔓 Token Unlinked\nYour saved token has been removed.`
+                        : `# No Token Saved\nYou don't have a saved token.`,
+                ),
+            ],
+            flags: MessageFlags.IsComponentsV2,
+        });
     },
 };
 
@@ -844,9 +908,10 @@ export async function handleLinkModal(interaction, client) {
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
     if (!isValidUserToken(token)) {
-        const c = new ContainerBuilder().setAccentColor(0xED4245);
-        c.addTextDisplayComponents(new TextDisplayBuilder().setContent(`# ❌ Invalid Token Format\nThat doesn't look like a valid Discord token. Copy the **Authorization** header value exactly.`));
-        await interaction.editReply({ components: [c], flags: MessageFlags.IsComponentsV2 });
+        await interaction.editReply({
+            components: [text(`# ❌ Invalid Token Format\nThat doesn't look like a valid Discord token. Copy the **Authorization** header value exactly.`)],
+            flags: MessageFlags.IsComponentsV2,
+        });
         return;
     }
 
@@ -861,20 +926,22 @@ export async function handleLinkModal(interaction, client) {
     } catch {}
 
     if (!verifyOk) {
-        const c = new ContainerBuilder().setAccentColor(0xED4245);
-        c.addTextDisplayComponents(new TextDisplayBuilder().setContent(`# ❌ Token Rejected by Discord\nMake sure you copied the \`Authorization\` header and try again.`));
-        await interaction.editReply({ components: [c], flags: MessageFlags.IsComponentsV2 });
+        await interaction.editReply({
+            components: [text(`# ❌ Token Rejected by Discord\nMake sure you copied the \`Authorization\` header and try again.`)],
+            flags: MessageFlags.IsComponentsV2,
+        });
         return;
     }
 
     ts.save(interaction.user.id, token);
-    const c = new ContainerBuilder().setAccentColor(0x57F287);
-    c.addTextDisplayComponents(
-        new TextDisplayBuilder().setContent(
-            `# ✅ Token Linked!\nLinked as **"${accountName}"**.\n\nYou can now use \`/quest\`, \`/questall\`, and \`/questlist\`.\nTo remove it, use \`/unlink\`.`,
-        ),
-    );
-    await interaction.editReply({ components: [c], flags: MessageFlags.IsComponentsV2 });
+    await interaction.editReply({
+        components: [
+            text(
+                `# ✅ Token Linked!\nLinked as **"${accountName}"**.\n\nYou can now use \`/quest\`, \`/questall\`, and \`/questlist\`.\nTo remove it, use \`/unlink\`.`,
+            ),
+        ],
+        flags: MessageFlags.IsComponentsV2,
+    });
 }
 
 // ── Button: link_prompt handler (called from interactionCreate) ────────────
@@ -911,15 +978,15 @@ export async function runAutoquestForUser(userId, quest, tokenStore, discordClie
         try {
             const user = await discordClient.users.fetch(userId);
             const dm = await user.createDM();
-            const c = new ContainerBuilder().setAccentColor(0x57F287);
-            c.addTextDisplayComponents(
-                new TextDisplayBuilder().setContent(
-                    `# 🤖 Auto-Quest Complete!\n**${live.config.messages.quest_name}** has been completed automatically.\n${claimed > 0 ? `🎁 **${claimed}** reward(s) claimed.\n` : ''}\nUse \`${PREFIX}autoquest\` to disable.`,
-                ),
-            );
-            await dm.send({ components: [c], flags: MessageFlags.IsComponentsV2 });
+            await dm.send({
+                components: [
+                    text(
+                        `# 🤖 Auto-Quest Complete!\n**${live.config.messages.quest_name}** has been completed automatically.\n${claimed > 0 ? `🎁 **${claimed}** reward(s) claimed.\n` : ''}\nUse \`${PREFIX}autoquest\` to disable.`,
+                    ),
+                ],
+                flags: MessageFlags.IsComponentsV2,
+            });
         } catch {}
-
     } catch (err) {
         const msg = err?.message ?? String(err);
         console.error(`[AutoQuest:${userId}] Error:`, msg);
@@ -929,9 +996,10 @@ export async function runAutoquestForUser(userId, quest, tokenStore, discordClie
             try {
                 const user = await discordClient.users.fetch(userId);
                 const dm = await user.createDM();
-                const c = new ContainerBuilder().setAccentColor(0xED4245);
-                c.addTextDisplayComponents(new TextDisplayBuilder().setContent(`# 🤖 Auto-Quest Paused\nYour saved token expired. Run \`${PREFIX}link\` to re-link, then \`${PREFIX}autoquest\` to re-enable.`));
-                await dm.send({ components: [c], flags: MessageFlags.IsComponentsV2 });
+                await dm.send({
+                    components: [text(`# 🤖 Auto-Quest Paused\nYour saved token expired. Run \`${PREFIX}link\` to re-link, then \`${PREFIX}autoquest\` to re-enable.`)],
+                    flags: MessageFlags.IsComponentsV2,
+                });
             } catch {}
         }
     }
