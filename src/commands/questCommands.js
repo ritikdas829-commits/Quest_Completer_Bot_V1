@@ -4,8 +4,6 @@ import {
     TextDisplayBuilder,
     SeparatorBuilder,
     SeparatorSpacingSize,
-    SectionBuilder,
-    ThumbnailBuilder,
     MediaGalleryBuilder,
     MediaGalleryItemBuilder,
     ActionRowBuilder,
@@ -141,7 +139,7 @@ function extractPercentFromLog(msg) {
     return null;
 }
 
-function resolveAssetUrl(raw, questId, appId, kind) {
+function resolveAssetUrl(raw, questId, appId) {
     if (!raw || typeof raw !== 'string') return null;
     const val = raw.trim();
     if (!val) return null;
@@ -151,24 +149,21 @@ function resolveAssetUrl(raw, questId, appId, kind) {
     if (val.startsWith('quests/')) return `https://cdn.discordapp.com/${val}`;
 
     const hasExt = /\.(png|jpe?g|webp|gif)(\?.*)?$/i.test(val);
-    if (kind === 'icon' && appId) {
+    if (questId) {
         return hasExt
-            ? `https://cdn.discordapp.com/app-icons/${appId}/${val}`
-            : `https://cdn.discordapp.com/app-icons/${appId}/${val}.png?size=512`;
+            ? `https://cdn.discordapp.com/quests/${questId}/${val}`
+            : `https://cdn.discordapp.com/quests/${questId}/${val}`;
     }
-    if (kind === 'tile' && appId) {
+    if (appId) {
         return hasExt
             ? `https://cdn.discordapp.com/app-assets/${appId}/quest-assets/${val}`
             : `https://cdn.discordapp.com/app-assets/${appId}/quest-assets/${val}.png`;
     }
-    if (questId) {
-        return `https://cdn.discordapp.com/quests/${questId}/${val}`;
-    }
     return null;
 }
 
-// 🎯 OFFICIAL QUESTS CDN BANNER & LOGO/THUMBNAIL RESOLVER
-function getQuestMedia(quest) {
+// 🎯 OFFICIAL QUESTS CDN BANNER RESOLVER (THUMBNAIL REMOVED)
+function getQuestBanner(quest) {
     const data = typeof quest?.toJSON === 'function' ? quest.toJSON() : {};
     const config = quest?.config ?? data.config ?? {};
     const assets = config.assets ?? {};
@@ -183,29 +178,19 @@ function getQuestMedia(quest) {
         '',
     ).trim() || null;
 
-    let banner = null;
     const keys = ['hero', 'quest_bar_hero', 'game_tile', 'logotype', 'banner'];
     for (const key of keys) {
-        const candidate = resolveAssetUrl(assets[key] ?? config[key], questId, appId, 'banner');
+        const candidate = resolveAssetUrl(assets[key] ?? config[key], questId, appId);
         if (candidate && candidate.startsWith('https://')) {
-            banner = candidate;
-            break;
+            return candidate;
         }
     }
 
-    const gameTileRaw = assets.game_tile ?? config.game_tile;
-    const iconRaw = app?.icon ?? config?.icon ?? data?.icon;
-
-    const thumb =
-        resolveAssetUrl(gameTileRaw, questId, appId, 'tile') ??
-        resolveAssetUrl(iconRaw, questId, appId, 'icon') ??
-        null;
-
-    return { banner, thumb };
+    return null;
 }
 
 function addBannerToContainer(container, quest) {
-    const { banner } = getQuestMedia(quest);
+    const banner = getQuestBanner(quest);
     if (banner && banner.startsWith('https://')) {
         try {
             container.addMediaGalleryComponents(
@@ -305,7 +290,6 @@ function buildQuestDashboardPayload(quests, selectedQuest, opts = {}) {
     const msgs = cfg.messages ?? {};
     const tasks = getTasks(cfg);
     const status = selectedQuest.userStatus ?? {};
-    const { thumb } = getQuestMedia(selectedQuest);
 
     const gameTitle = msgs.game_title || cfg.application?.name || 'Unknown Game';
     const publisher = msgs.game_publisher || 'Unknown Publisher';
@@ -363,16 +347,7 @@ function buildQuestDashboardPayload(quests, selectedQuest, opts = {}) {
     }
 
     const mainContainer = new ContainerBuilder();
-    const header = text(`# 🛠️ ${gameTitle}\n### ✨ Quest Overview`);
-    if (thumb && thumb.startsWith('https://')) {
-        mainContainer.addSectionComponents(
-            new SectionBuilder()
-                .addTextDisplayComponents(header)
-                .setThumbnailAccessory(new ThumbnailBuilder().setURL(thumb)),
-        );
-    } else {
-        mainContainer.addTextDisplayComponents(header);
-    }
+    mainContainer.addTextDisplayComponents(text(`# 🛠️ ${gameTitle}\n### ✨ Quest Overview`));
 
     let overview = '';
     overview += `🎁 **Reward:** ${rewardSummary} ✨\n`;
@@ -876,7 +851,6 @@ async function runQuestList(userId, tokenStore, send) {
         for (const q of all.slice(0, 10)) {
             const cfg = q.config ?? {};
             const msgs = cfg.messages ?? {};
-            const { thumb } = getQuestMedia(q);
             const expiresEpoch = Math.floor(new Date(cfg.expires_at).getTime() / 1000);
             const daysLeft = Math.max(0, Math.ceil((new Date(cfg.expires_at).getTime() - Date.now()) / 86400000));
 
@@ -904,16 +878,9 @@ async function runQuestList(userId, tokenStore, send) {
             });
 
             const c = new ContainerBuilder();
-            const head = text(`# ${st.icon}  ${msgs.quest_name || 'Discord Quest'}\n*${msgs.game_title || 'Unknown Game'}*  •  ${msgs.game_publisher || 'Unknown Publisher'}`);
-            if (thumb && thumb.startsWith('https://')) {
-                c.addSectionComponents(
-                    new SectionBuilder()
-                        .addTextDisplayComponents(head)
-                        .setThumbnailAccessory(new ThumbnailBuilder().setURL(thumb)),
-                );
-            } else {
-                c.addTextDisplayComponents(head);
-            }
+            c.addTextDisplayComponents(
+                text(`# ${st.icon}  ${msgs.quest_name || 'Discord Quest'}\n*${msgs.game_title || 'Unknown Game'}*  •  ${msgs.game_publisher || 'Unknown Publisher'}`),
+            );
             c.addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true));
             c.addTextDisplayComponents(
                 text(
