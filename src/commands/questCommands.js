@@ -124,7 +124,24 @@ function getTaskProgress(type, cfg, status) {
     return Math.min(100, Math.floor((cur / target) * 100));
 }
 
-// 🎯 OFFICIAL QUESTS CDN BANNER & THUMBNAIL RESOLVER
+function extractPercentFromLog(msg) {
+    const str = String(msg ?? '');
+    const pctMatch = str.match(/(\d{1,3}(?:\.\d+)?)\s*%/);
+    if (pctMatch) {
+        return Math.min(100, Math.max(0, Math.floor(Number(pctMatch[1]))));
+    }
+    const fracMatch = str.match(/(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)/);
+    if (fracMatch) {
+        const cur = Number(fracMatch[1]);
+        const tot = Number(fracMatch[2]);
+        if (Number.isFinite(cur) && Number.isFinite(tot) && tot > 0) {
+            return Math.min(100, Math.max(0, Math.floor((cur / tot) * 100)));
+        }
+    }
+    return null;
+}
+
+// 🎯 OFFICIAL QUESTS CDN BANNER & LOGO/THUMBNAIL RESOLVER
 function getQuestMedia(quest) {
     const data = quest?.toJSON?.() ?? {};
     const config = quest?.config ?? data.config ?? {};
@@ -154,24 +171,28 @@ function getQuestMedia(quest) {
     }
 
     const app = quest?.application || config.application || data.application || {};
-    const appId = app.id || config.application_id;
+    const appId = app.id || config.application_id || data.application_id;
     const gameTile = typeof assets.game_tile === 'string'
         ? assets.game_tile.trim()
         : typeof config.game_tile === 'string'
         ? config.game_tile.trim()
         : '';
-    const rawIcon = typeof (app.icon || config.icon) === 'string'
-        ? (app.icon || config.icon).trim()
+    const rawIcon = typeof (app.icon || config.icon || data.icon) === 'string'
+        ? (app.icon || config.icon || data.icon).trim()
         : '';
 
     let thumb = null;
-    if (appId && gameTile) {
-        thumb = gameTile.startsWith('http')
-            ? gameTile
-            : gameTile.startsWith('quests/')
-            ? `https://cdn.discordapp.com/${gameTile}`
-            : `https://cdn.discordapp.com/app-assets/${appId}/quest-assets/${gameTile}.png`;
-    } else if (appId && rawIcon) {
+    if (gameTile) {
+        if (gameTile.startsWith('http')) {
+            thumb = gameTile;
+        } else if (gameTile.startsWith('quests/')) {
+            thumb = `https://cdn.discordapp.com/${gameTile}`;
+        } else if (appId) {
+            thumb = `https://cdn.discordapp.com/app-assets/${appId}/quest-assets/${gameTile}.png`;
+        } else if (questId) {
+            thumb = `https://cdn.discordapp.com/quests/${questId}/${gameTile}`;
+        }
+    } else if (rawIcon && appId) {
         thumb = rawIcon.startsWith('http')
             ? rawIcon
             : `https://cdn.discordapp.com/app-icons/${appId}/${rawIcon}.png?size=512`;
@@ -274,6 +295,7 @@ function buildQuestDashboardPayload(quests, selectedQuest, opts = {}) {
         customLogs = '',
         isTaskActive = false,
         claimed = 0,
+        livePercent = null,
     } = opts;
 
     const cfg = selectedQuest.config ?? {};
@@ -294,7 +316,10 @@ function buildQuestDashboardPayload(quests, selectedQuest, opts = {}) {
     const mobileKeys = Object.keys(platformProgress).filter((k) => k.includes('MOBILE'));
     const desktopTotal = desktopKeys.length ? Math.max(...desktopKeys.map((k) => platformProgress[k])) : 0;
     const mobileTotal = mobileKeys.length ? Math.max(...mobileKeys.map((k) => platformProgress[k])) : 0;
-    const totalPct = Math.max(desktopTotal, mobileTotal);
+    const basePct = Math.max(desktopTotal, mobileTotal);
+    const totalPct = livePercent != null
+        ? Math.min(100, Math.max(0, Math.floor(Number(livePercent) || 0)))
+        : basePct;
 
     const rewardsList = cfg.rewards_config?.rewards ?? [];
     const rewardTexts = rewardsList.map((r) => {
@@ -482,6 +507,7 @@ async function runQuestOne(userId, tokenStore, send) {
     let currentLogs = '';
     let currentStatus = 'Ready — Click Start Task or pick a quest';
     let currentClaimed = 0;
+    let currentPercent = 0;
     let currentRunController = null;
 
     const refreshLiveQuests = async () => {
@@ -503,6 +529,7 @@ async function runQuestOne(userId, tokenStore, send) {
             customLogs: currentLogs,
             isTaskActive: Boolean(getActiveRun(userId)),
             claimed: currentClaimed,
+            livePercent: null,
         }),
     );
 
@@ -524,6 +551,7 @@ async function runQuestOne(userId, tokenStore, send) {
             const pickedId = interaction.values[0];
             currentQuest = valid.find((q) => String(q.id) === String(pickedId)) ?? valid[0];
             currentClaimed = 0;
+            currentPercent = 0;
             currentStatus = 'Selected — Click Start Task to begin';
             currentLogs = '';
             await panelMsg.edit(
@@ -532,6 +560,7 @@ async function runQuestOne(userId, tokenStore, send) {
                     customLogs: currentLogs,
                     isTaskActive: Boolean(getActiveRun(userId)),
                     claimed: currentClaimed,
+                    livePercent: null,
                 }),
             ).catch(() => {});
             return;
@@ -547,22 +576,43 @@ async function runQuestOne(userId, tokenStore, send) {
                 const { signal } = controller;
 
                 currentClaimed = 0;
+                currentPercent = 0;
                 currentStatus = '⚙️ Solving Quest...';
                 const logs = [];
-                const log = (m) => {
-                    console.log(m);
-                    logs.push(String(m));
-                    currentLogs = logs.slice(-12).join('\n');
+                let lastUiPct = -1;
+                let lastEditTs = 0;
+
+                const pushProgressUi = async (force = false) => {
+                    const nowTs = Date.now();
+                    if (!force && currentPercent === lastUiPct && nowTs - lastEditTs < 2500) return;
+                    if (!force && nowTs - lastEditTs < 1500 && currentPercent < 100) return;
+                    lastUiPct = currentPercent;
+                    lastEditTs = nowTs;
+                    await panelMsg.edit(
+                        buildQuestDashboardPayload(valid, currentQuest, {
+                            statusText: currentStatus,
+                            customLogs: currentLogs || '[START] Quest solver initialized...',
+                            isTaskActive: true,
+                            claimed: currentClaimed,
+                            livePercent: currentPercent,
+                        }),
+                    ).catch(() => {});
                 };
 
-                await panelMsg.edit(
-                    buildQuestDashboardPayload(valid, currentQuest, {
-                        statusText: currentStatus,
-                        customLogs: currentLogs || '[START] Quest solver initialized...',
-                        isTaskActive: true,
-                        claimed: currentClaimed,
-                    }),
-                ).catch(() => {});
+                const log = (m) => {
+                    const line = String(m);
+                    console.log(line);
+                    logs.push(line);
+                    currentLogs = logs.slice(-12).join('\n');
+
+                    const parsedPct = extractPercentFromLog(line);
+                    if (parsedPct != null) {
+                        currentPercent = Math.max(currentPercent, parsedPct);
+                        void pushProgressUi(false);
+                    }
+                };
+
+                await pushProgressUi(true);
 
                 try {
                     const done = await manager.doingQuest(currentQuest, log, signal);
@@ -574,6 +624,7 @@ async function runQuestOne(userId, tokenStore, send) {
                         const failLine = logs.filter((l) => l.startsWith('[FAIL]')).slice(-2).join('\n');
                         if (failLine) currentLogs = `${currentLogs}\n${failLine}`;
                     } else {
+                        currentPercent = 100;
                         const claimed = await manager.claimRewards(log).catch(() => 0);
                         currentClaimed = Number(claimed) || 0;
                         currentStatus = '✅ Quest Complete!';
@@ -595,6 +646,7 @@ async function runQuestOne(userId, tokenStore, send) {
                             customLogs: currentLogs,
                             isTaskActive: false,
                             claimed: currentClaimed,
+                            livePercent: currentPercent > 0 ? currentPercent : null,
                         }),
                     ).catch(() => {});
                 }
@@ -614,6 +666,7 @@ async function runQuestOne(userId, tokenStore, send) {
                         customLogs: currentLogs,
                         isTaskActive: false,
                         claimed: currentClaimed,
+                        livePercent: currentPercent > 0 ? currentPercent : null,
                     }),
                 ).catch(() => {});
                 return;
@@ -628,6 +681,7 @@ async function runQuestOne(userId, tokenStore, send) {
                         customLogs: currentLogs,
                         isTaskActive: Boolean(getActiveRun(userId)),
                         claimed: currentClaimed,
+                        livePercent: getActiveRun(userId) && currentPercent > 0 ? currentPercent : null,
                     }),
                 ).catch(() => {});
             }
@@ -664,23 +718,49 @@ async function runQuestAll(userId, tokenStore, send) {
             return false;
         }
 
+        const percents = valid.map(() => 0);
         const progressMsgs = await Promise.all(
             valid.map((q) =>
                 send(
                     buildQuestDashboardPayload(valid, q, {
                         statusText: '⚙️ Solving Quest...',
                         isTaskActive: true,
+                        livePercent: 0,
                     }),
                 ),
             ),
         );
 
         const questLogs = valid.map(() => []);
+        const lastUiPct = valid.map(() => -1);
+        const lastEditTs = valid.map(() => 0);
+
         const questResults = await Promise.allSettled(
             valid.map((quest, i) => {
                 const log = (m) => {
-                    console.log(m);
-                    questLogs[i].push(String(m));
+                    const line = String(m);
+                    console.log(line);
+                    questLogs[i].push(line);
+
+                    const parsedPct = extractPercentFromLog(line);
+                    if (parsedPct != null && parsedPct > percents[i]) {
+                        percents[i] = parsedPct;
+                        const nowTs = Date.now();
+                        if (parsedPct === 100 || (parsedPct >= lastUiPct[i] + 2 && nowTs - lastEditTs[i] >= 1500)) {
+                            lastUiPct[i] = parsedPct;
+                            lastEditTs[i] = nowTs;
+                            void progressMsgs[i]
+                                .edit(
+                                    buildQuestDashboardPayload(valid, quest, {
+                                        statusText: '⚙️ Solving Quest...',
+                                        customLogs: questLogs[i].slice(-10).join('\n'),
+                                        isTaskActive: true,
+                                        livePercent: percents[i],
+                                    }),
+                                )
+                                .catch(() => {});
+                        }
+                    }
                 };
                 return manager.doingQuest(quest, log, signal);
             }),
@@ -694,6 +774,7 @@ async function runQuestAll(userId, tokenStore, send) {
                             statusText: '🛑 Quest Stopped',
                             customLogs: questLogs[idx].slice(-10).join('\n') || '[STOP] Cancelled by user.',
                             isTaskActive: false,
+                            livePercent: percents[idx] > 0 ? percents[idx] : null,
                         }),
                     ),
                 ),
@@ -716,6 +797,7 @@ async function runQuestAll(userId, tokenStore, send) {
                         statusText: '❌ Quest Failed',
                         customLogs: reason,
                         isTaskActive: false,
+                        livePercent: percents[idx] > 0 ? percents[idx] : null,
                     }),
                 );
             }),
@@ -742,6 +824,7 @@ async function runQuestAll(userId, tokenStore, send) {
                         customLogs: questLogs[idx].slice(-10).join('\n'),
                         isTaskActive: false,
                         claimed: i === 0 ? claimed : claimedPer,
+                        livePercent: 100,
                     }),
                 );
             }),
