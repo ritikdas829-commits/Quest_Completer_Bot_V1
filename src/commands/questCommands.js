@@ -22,6 +22,39 @@ import { TokenStore } from '../quest/tokenStore.js';
 import { enableAutoquest, disableAutoquest, isAutoquestEnabled } from '../quest/autoquestStore.js';
 import { PREFIX } from '../utils/config.js';
 
+// ── Active Quest Run Tracker (per userId) ──────────────────────────────────
+const activeRuns = new Map(); // userId -> { controller: AbortController, mode: 'one' | 'all', startedAt: number }
+
+function startUserRun(userId, mode) {
+    const prev = activeRuns.get(userId);
+    if (prev) {
+        prev.controller.abort();
+    }
+    const controller = new AbortController();
+    const entry = { controller, mode, startedAt: Date.now() };
+    activeRuns.set(userId, entry);
+    return controller;
+}
+
+function clearUserRun(userId, controller) {
+    const current = activeRuns.get(userId);
+    if (!controller || current?.controller === controller) {
+        activeRuns.delete(userId);
+    }
+}
+
+export function stopUserRun(userId) {
+    const current = activeRuns.get(userId);
+    if (!current) return false;
+    current.controller.abort();
+    activeRuns.delete(userId);
+    return true;
+}
+
+export function getActiveRun(userId) {
+    return activeRuns.get(userId) ?? null;
+}
+
 // ── TokenStore (shared instance via BOT_TOKEN as secret) ───────────────────
 export function makeTokenStore(secret) {
     return new TokenStore(secret);
@@ -156,7 +189,7 @@ function buildQuestSelectCard(quests) {
 }
 
 function buildQuestInfoCard(quest, phase, claimed = 0, failReason = '') {
-    const cfg  = quest.config;
+    const cfg = quest.config;
     const msgs = cfg.messages;
     const appId = cfg.application.id;
 
@@ -193,12 +226,13 @@ function buildQuestInfoCard(quest, phase, claimed = 0, failReason = '') {
     const daysLeft = Math.max(0, Math.ceil((new Date(cfg.expires_at).getTime() - Date.now()) / 86400000));
 
     const PHASE = {
-        starting: { color: 0x5865F2, title: '⚙️  Solving Quest...',  bar: '`░░░░░░░░░░`  **0%**  —  *Working on it...*' },
-        done:     { color: 0x57F287, title: '✅  Quest Complete!',    bar: '`██████████`  **100%**' },
-        failed:   { color: 0xED4245, title: '❌  Quest Failed',       bar: '' },
+        starting: { color: 0x5865F2, title: '⚙️  Solving Quest...', bar: '`░░░░░░░░░░`  **0%**  —  *Working on it...*' },
+        done:     { color: 0x57F287, title: '✅  Quest Complete!',   bar: '`██████████`  **100%**' },
+        stopped:  { color: 0xFEE75C, title: '🛑  Quest Stopped',     bar: '`▒▒▒▒▒▒▒▒▒▒`  **Stopped by user**' },
+        failed:   { color: 0xED4245, title: '❌  Quest Failed',      bar: '' },
     };
 
-    const p = PHASE[phase];
+    const p = PHASE[phase] ?? PHASE.failed;
     const progressText = phase === 'failed' && failReason
         ? `\`░░░░░░░░░░\`  **0%**\n\`\`\`\n${failReason.slice(0, 300)}\n\`\`\``
         : p.bar;
@@ -206,7 +240,9 @@ function buildQuestInfoCard(quest, phase, claimed = 0, failReason = '') {
     const footerNote = phase === 'done' && claimed > 0
         ? `-# 🎁 ${claimed} reward(s) claimed`
         : phase === 'starting'
-        ? `-# Quest Bot  •  Please wait...`
+        ? `-# Quest Bot  •  Use ${PREFIX}stop to cancel`
+        : phase === 'stopped'
+        ? `-# Cancelled via ${PREFIX}stop`
         : phase === 'failed'
         ? `-# Requires manual completion in the Discord app`
         : '';
@@ -248,9 +284,14 @@ async function runQuestOne(userId, tokenStore, send) {
     const token = tokenStore.get(userId);
     if (!token) { await send(buildLinkPrompt()); return false; }
 
+    const controller = startUserRun(userId, 'one');
+    const { signal } = controller;
+
     const qc = new QuestClient(token);
     try {
         const manager = await qc.fetchQuests();
+        if (signal.aborted) return false;
+
         const valid = manager.filterQuestsValid();
         if (valid.length === 0) { await send(buildNoQuestsCard()); return false; }
 
@@ -272,6 +313,11 @@ async function runQuestOne(userId, tokenStore, send) {
             return false;
         }
 
+        if (signal.aborted) {
+            await selMsg.edit(buildQuestInfoCard(valid.find((q) => q.id === selectedId) ?? valid[0], 'stopped')).catch(() => {});
+            return false;
+        }
+
         await selMsg.edit({ components: [], flags: MessageFlags.IsComponentsV2 });
 
         const quest = valid.find((q) => q.id === selectedId);
@@ -279,10 +325,15 @@ async function runQuestOne(userId, tokenStore, send) {
 
         const logs = [];
         const log = (m) => { console.log(m); logs.push(m); };
-        const questDone = await manager.doingQuest(quest, log);
+        const questDone = await manager.doingQuest(quest, log, signal);
+
+        if (signal.aborted) {
+            await progressMsg.edit(buildQuestInfoCard(quest, 'stopped')).catch(() => {});
+            return false;
+        }
 
         if (!questDone) {
-            const failReason = logs.filter(l => l.startsWith('[FAIL]')).slice(-2).join('\n') || logs.slice(-3).join('\n') || 'Could not be completed automatically.';
+            const failReason = logs.filter((l) => l.startsWith('[FAIL]')).slice(-2).join('\n') || logs.slice(-3).join('\n') || 'Could not be completed automatically.';
             await progressMsg.edit(buildQuestInfoCard(quest, 'failed', 0, failReason));
             return false;
         }
@@ -292,6 +343,7 @@ async function runQuestOne(userId, tokenStore, send) {
         return true;
 
     } catch (err) {
+        if (signal.aborted || err?.name === 'AbortError') return false;
         const msg = err?.message ?? String(err);
         if (msg.includes('401') && tokenStore.has(userId)) {
             tokenStore.remove(userId); disableAutoquest(userId);
@@ -300,6 +352,8 @@ async function runQuestOne(userId, tokenStore, send) {
             await send(buildErrorCard(err)).catch(() => {});
         }
         return false;
+    } finally {
+        clearUserRun(userId, controller);
     }
 }
 
@@ -307,9 +361,14 @@ async function runQuestAll(userId, tokenStore, send) {
     const token = tokenStore.get(userId);
     if (!token) { await send(buildLinkPrompt()); return false; }
 
+    const controller = startUserRun(userId, 'all');
+    const { signal } = controller;
+
     const qc = new QuestClient(token);
     try {
         const manager = await qc.fetchQuests();
+        if (signal.aborted) return false;
+
         const valid = manager.filterQuestsValid();
         if (valid.length === 0) { await send(buildNoQuestsCard()); return false; }
 
@@ -319,16 +378,23 @@ async function runQuestAll(userId, tokenStore, send) {
         const questResults = await Promise.allSettled(
             valid.map((quest, i) => {
                 const log = (m) => { console.log(m); questLogs[i].push(m); };
-                return manager.doingQuest(quest, log);
+                return manager.doingQuest(quest, log, signal);
             }),
         );
 
+        if (signal.aborted) {
+            await Promise.allSettled(
+                valid.map((q, idx) => progressMsgs[idx].edit(buildQuestInfoCard(q, 'stopped'))),
+            );
+            return false;
+        }
+
         const completed = valid.filter((_, i) => questResults[i].status === 'fulfilled' && questResults[i].value === true);
-        const skipped   = valid.filter((_, i) => questResults[i].status === 'rejected' || (questResults[i].status === 'fulfilled' && questResults[i].value === false));
+        const skipped = valid.filter((_, i) => questResults[i].status === 'rejected' || (questResults[i].status === 'fulfilled' && questResults[i].value === false));
 
         await Promise.allSettled(skipped.map((q) => {
             const idx = valid.indexOf(q);
-            const failLogs = questLogs[idx].filter(l => l.startsWith('[FAIL]'));
+            const failLogs = questLogs[idx].filter((l) => l.startsWith('[FAIL]'));
             const reason = questResults[idx].status === 'rejected'
                 ? questResults[idx].reason?.message ?? 'Unknown error'
                 : failLogs.slice(-2).join('\n') || questLogs[idx].slice(-3).join('\n') || 'Could not be completed automatically.';
@@ -352,6 +418,7 @@ async function runQuestAll(userId, tokenStore, send) {
         return true;
 
     } catch (err) {
+        if (signal.aborted || err?.name === 'AbortError') return false;
         const msg = err?.message ?? String(err);
         if (msg.includes('401') && tokenStore.has(userId)) {
             tokenStore.remove(userId); disableAutoquest(userId);
@@ -360,6 +427,8 @@ async function runQuestAll(userId, tokenStore, send) {
             await send(buildErrorCard(err)).catch(() => {});
         }
         return false;
+    } finally {
+        clearUserRun(userId, controller);
     }
 }
 
@@ -444,6 +513,63 @@ async function runQuestList(userId, tokenStore, send) {
     }
 }
 
+async function runStop(userId, replyFn) {
+    const stopped = stopUserRun(userId);
+    const c = new ContainerBuilder().setAccentColor(stopped ? 0x57F287 : 0x4F545C);
+    c.addTextDisplayComponents(
+        new TextDisplayBuilder().setContent(
+            stopped
+                ? `# 🛑 Quest Run Stopped\nYour active quest task has been stopped.\n\nUse \`${PREFIX}quest\` or \`${PREFIX}q\` whenever you want to start again.`
+                : `# ℹ️ Nothing Running\nYou don't have an active quest run right now.`,
+        ),
+    );
+    await replyFn({ components: [c], flags: MessageFlags.IsComponentsV2 });
+}
+
+async function runStatus(userId, tokenStore, replyFn) {
+    const token = tokenStore.get(userId);
+    const autoOn = isAutoquestEnabled(userId);
+    const activeRun = getActiveRun(userId);
+
+    let tokenStatus = '🔴 Not Linked';
+    if (token) {
+        try {
+            const res = await fetch('https://discord.com/api/v10/users/@me', { headers: { Authorization: token } });
+            if (res.ok) {
+                const data = await res.json();
+                const name = data.global_name || data.username || 'Linked Account';
+                tokenStatus = `🟢 Valid (**${name}**)`;
+            } else if (res.status === 401) {
+                tokenStore.remove(userId);
+                disableAutoquest(userId);
+                tokenStatus = '🔴 Expired (Removed)';
+            } else {
+                tokenStatus = `🟡 Check Failed (HTTP ${res.status})`;
+            }
+        } catch {
+            tokenStatus = '🟡 Network Check Failed';
+        }
+    }
+
+    const runStatusText = activeRun
+        ? `⚙️ Running (\`${activeRun.mode === 'all' ? 'questall' : 'quest'}\`) • Started <t:${Math.floor(activeRun.startedAt / 1000)}:R>`
+        : '⚪ Idle';
+
+    const autoStatusText = autoOn ? '🟢 Enabled' : '⚪ Disabled';
+
+    const c = new ContainerBuilder().setAccentColor(activeRun ? 0x5865F2 : 0x57F287);
+    c.addTextDisplayComponents(
+        new TextDisplayBuilder().setContent(
+            `# 📊 Bot & Quest Status\n` +
+            `🔑 **Token:** ${tokenStatus}\n` +
+            `🤖 **Auto-Quest:** ${autoStatusText}\n` +
+            `▶️ **Active Task:** ${runStatusText}\n\n` +
+            `-# Shortcuts: \`${PREFIX}s\` = status • \`${PREFIX}q\` = questall • \`${PREFIX}stop\` = stop`,
+        ),
+    );
+    await replyFn({ components: [c], flags: MessageFlags.IsComponentsV2 });
+}
+
 async function runTokenCheck(userId, tokenStore, replyFn) {
     const token = tokenStore.get(userId);
 
@@ -518,6 +644,7 @@ export const questCmd = {
 export const questAllCmd = {
     data: new SlashCommandBuilder().setName('questall').setDescription('Complete all quests at once'),
     prefix: 'questall',
+    aliases: ['q'],
     async execute(interaction, client) {
         await interaction.deferReply();
         await runQuestAll(interaction.user.id, client.tokenStore, (opts) => interaction.followUp(opts));
@@ -525,6 +652,47 @@ export const questAllCmd = {
     async prefixExecute(message, _args, client) {
         await runQuestAll(message.author.id, client.tokenStore, (opts) => message.channel.send(opts));
     },
+};
+
+export const qCmd = {
+    data: questAllCmd.data,
+    prefix: 'q',
+    aliases: ['questall'],
+    execute: questAllCmd.execute,
+    prefixExecute: questAllCmd.prefixExecute,
+};
+
+export const stopCmd = {
+    data: new SlashCommandBuilder().setName('stop').setDescription('Stop your currently running quest task'),
+    prefix: 'stop',
+    async execute(interaction) {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        await runStop(interaction.user.id, (opts) => interaction.editReply(opts));
+    },
+    async prefixExecute(message) {
+        await runStop(message.author.id, (opts) => message.reply(opts));
+    },
+};
+
+export const statusCmd = {
+    data: new SlashCommandBuilder().setName('status').setDescription('Check your token, auto-quest, and active run status'),
+    prefix: 'status',
+    aliases: ['s'],
+    async execute(interaction, client) {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        await runStatus(interaction.user.id, client.tokenStore, (opts) => interaction.editReply(opts));
+    },
+    async prefixExecute(message, _args, client) {
+        await runStatus(message.author.id, client.tokenStore, (opts) => message.reply(opts));
+    },
+};
+
+export const sCmd = {
+    data: statusCmd.data,
+    prefix: 's',
+    aliases: ['status'],
+    execute: statusCmd.execute,
+    prefixExecute: statusCmd.prefixExecute,
 };
 
 export const questListCmd = {
@@ -569,7 +737,7 @@ export const linkCmd = {
     data: new SlashCommandBuilder().setName('link').setDescription('Save your Discord token so you never have to enter it again'),
     prefix: 'link',
 
-    async execute(interaction, client) {
+    async execute(interaction) {
         await interaction.showModal(buildLinkModal());
     },
 
@@ -619,7 +787,7 @@ export const linkCmd = {
             const c = new ContainerBuilder().setAccentColor(0x57F287);
             c.addTextDisplayComponents(
                 new TextDisplayBuilder().setContent(
-                    `# ✅ Token Linked!\nLinked as **"${accountName}"**.\n\nYou can now use \`${PREFIX}quest\`, \`${PREFIX}questall\`, and \`${PREFIX}questlist\`.\nTo remove it, use \`${PREFIX}unlink\`.`,
+                    `# ✅ Token Linked!\nLinked as **"${accountName}"**.\n\nYou can now use \`${PREFIX}quest\`, \`${PREFIX}questall\` (\`${PREFIX}q\`), and \`${PREFIX}questlist\`.\nTo remove it, use \`${PREFIX}unlink\`.`,
                 ),
             );
             await sendDM({ components: [c], flags: MessageFlags.IsComponentsV2 });
@@ -636,6 +804,7 @@ export const unlinkCmd = {
 
     async execute(interaction, client) {
         const ts = client.tokenStore;
+        stopUserRun(interaction.user.id);
         const removed = ts.remove(interaction.user.id);
         disableAutoquest(interaction.user.id);
         const c = new ContainerBuilder().setAccentColor(removed ? 0xFEE75C : 0x4F545C);
@@ -651,6 +820,7 @@ export const unlinkCmd = {
 
     async prefixExecute(message, _args, client) {
         const ts = client.tokenStore;
+        stopUserRun(message.author.id);
         const removed = ts.remove(message.author.id);
         disableAutoquest(message.author.id);
         const c = new ContainerBuilder().setAccentColor(removed ? 0xFEE75C : 0x4F545C);
