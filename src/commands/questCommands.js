@@ -99,6 +99,14 @@ function formatRelativeTag(v) {
     return `<t:${Math.floor(d.getTime() / 1000)}:R>`;
 }
 
+function formatClock(d = new Date()) {
+    return [
+        String(d.getHours()).padStart(2, '0'),
+        String(d.getMinutes()).padStart(2, '0'),
+        String(d.getSeconds()).padStart(2, '0'),
+    ].join(':');
+}
+
 function getTasks(c) {
     return c?.task_config?.tasks ?? c?.task_config_v2?.tasks ?? {};
 }
@@ -162,7 +170,7 @@ function resolveAssetUrl(raw, questId, appId) {
     return null;
 }
 
-// 🎯 OFFICIAL QUESTS CDN BANNER RESOLVER (THUMBNAIL REMOVED)
+// 🎯 OFFICIAL QUESTS CDN BANNER RESOLVER (NO THUMBNAIL / NO LOGO)
 function getQuestBanner(quest) {
     const data = typeof quest?.toJSON === 'function' ? quest.toJSON() : {};
     const config = quest?.config ?? data.config ?? {};
@@ -202,7 +210,82 @@ function addBannerToContainer(container, quest) {
     }
 }
 
-// ── UI Builders (Clean Container Box — No Accent Line) ─────────────────────
+function getQuestMeta(quest, livePercent = null) {
+    const cfg = quest.config ?? {};
+    const msgs = cfg.messages ?? {};
+    const tasks = getTasks(cfg);
+    const status = quest.userStatus ?? {};
+
+    const gameTitle = msgs.game_title || cfg.application?.name || 'Unknown Game';
+    const publisher = msgs.game_publisher || 'Unknown Publisher';
+    const questName = msgs.quest_name || 'Discord Quest';
+
+    const platformProgress = {};
+    for (const t of Object.keys(tasks)) {
+        platformProgress[t] = getTaskProgress(t, tasks[t], status);
+    }
+    const desktopKeys = Object.keys(platformProgress).filter((k) => !k.includes('MOBILE'));
+    const mobileKeys = Object.keys(platformProgress).filter((k) => k.includes('MOBILE'));
+    const desktopTotal = desktopKeys.length ? Math.max(...desktopKeys.map((k) => platformProgress[k])) : 0;
+    const mobileTotal = mobileKeys.length ? Math.max(...mobileKeys.map((k) => platformProgress[k])) : 0;
+    const basePct = Math.max(desktopTotal, mobileTotal);
+    const totalPct = livePercent != null
+        ? Math.min(100, Math.max(0, Math.floor(Number(livePercent) || 0)))
+        : basePct;
+
+    const rewardsList = cfg.rewards_config?.rewards ?? [];
+    const rewardTexts = rewardsList.map((r) => {
+        const rName = r.messages?.name || 'Reward';
+        if (r.orb_quantity) return `${r.orb_quantity} Orbs`;
+        if (r.quantity) return `${r.quantity}d Nitro`;
+        return rName;
+    });
+    const rewardSummary = rewardTexts.length ? rewardTexts.join(', ') : 'Exclusive Reward';
+
+    const seenT = new Set();
+    const taskLines = [];
+    for (const type of Object.keys(tasks)) {
+        const base = type.replace(/_\d+$/, '');
+        if (seenT.has(base)) continue;
+        seenT.add(base);
+        const t = tasks[type];
+
+        let taskIcon = '⚙️';
+        let taskLabel = type.replace(/_/g, ' ');
+        if (type.includes('PLAY_ON_DESKTOP')) {
+            taskIcon = '🖥️';
+            taskLabel = `Play On Desktop for ${Math.ceil((t.target || 900) / 60)} minutes`;
+        } else if (type.includes('WATCH_VIDEO_ON_MOBILE')) {
+            taskIcon = '📱';
+            taskLabel = `Watch Video On Mobile for ${Math.ceil((t.target || 0) / 60)} minutes`;
+        } else if (type.includes('WATCH_VIDEO')) {
+            taskIcon = '🎬';
+            taskLabel = `Watch Video On Desktop for ${Math.ceil((t.target || 0) / 60)} minutes`;
+        } else if (type.includes('PLAY_ON_XBOX')) {
+            taskIcon = '🎮';
+            taskLabel = 'Play on Xbox';
+        } else if (type.includes('PLAY_ON_PLAYSTATION')) {
+            taskIcon = '🎮';
+            taskLabel = 'Play on PlayStation';
+        }
+        taskLines.push(`${taskIcon} ${taskLabel}`);
+    }
+
+    return {
+        cfg,
+        status,
+        gameTitle,
+        publisher,
+        questName,
+        desktopTotal,
+        mobileTotal,
+        totalPct,
+        rewardSummary,
+        taskLines,
+    };
+}
+
+// ── UI Builders (Clean Container Box — No Accent Line, No Thumb/Logo) ──────
 
 function buildLinkModal() {
     const modal = new ModalBuilder()
@@ -277,7 +360,8 @@ function buildErrorCard(err) {
     return { components: [c], flags: MessageFlags.IsComponentsV2 };
 }
 
-function buildQuestDashboardPayload(quests, selectedQuest, opts = {}) {
+// ── UI 1: /quest Interactive Panel UI ──────────────────────────────────────
+function buildQuestSinglePanelPayload(quests, selectedQuest, opts = {}) {
     const {
         statusText = 'Idle — Ready to start',
         customLogs = '',
@@ -286,65 +370,18 @@ function buildQuestDashboardPayload(quests, selectedQuest, opts = {}) {
         livePercent = null,
     } = opts;
 
-    const cfg = selectedQuest.config ?? {};
-    const msgs = cfg.messages ?? {};
-    const tasks = getTasks(cfg);
-    const status = selectedQuest.userStatus ?? {};
-
-    const gameTitle = msgs.game_title || cfg.application?.name || 'Unknown Game';
-    const publisher = msgs.game_publisher || 'Unknown Publisher';
-    const questName = msgs.quest_name || 'Discord Quest';
-
-    const platformProgress = {};
-    for (const t of Object.keys(tasks)) {
-        platformProgress[t] = getTaskProgress(t, tasks[t], status);
-    }
-    const desktopKeys = Object.keys(platformProgress).filter((k) => !k.includes('MOBILE'));
-    const mobileKeys = Object.keys(platformProgress).filter((k) => k.includes('MOBILE'));
-    const desktopTotal = desktopKeys.length ? Math.max(...desktopKeys.map((k) => platformProgress[k])) : 0;
-    const mobileTotal = mobileKeys.length ? Math.max(...mobileKeys.map((k) => platformProgress[k])) : 0;
-    const basePct = Math.max(desktopTotal, mobileTotal);
-    const totalPct = livePercent != null
-        ? Math.min(100, Math.max(0, Math.floor(Number(livePercent) || 0)))
-        : basePct;
-
-    const rewardsList = cfg.rewards_config?.rewards ?? [];
-    const rewardTexts = rewardsList.map((r) => {
-        const rName = r.messages?.name || 'Reward';
-        if (r.orb_quantity) return `${r.orb_quantity} Orbs`;
-        if (r.quantity) return `${r.quantity}d Nitro`;
-        return rName;
-    });
-    const rewardSummary = rewardTexts.length ? rewardTexts.join(', ') : 'Exclusive Reward';
-
-    const seenT = new Set();
-    const taskLines = [];
-    for (const type of Object.keys(tasks)) {
-        const base = type.replace(/_\d+$/, '');
-        if (seenT.has(base)) continue;
-        seenT.add(base);
-        const t = tasks[type];
-
-        let taskIcon = '⚙️';
-        let taskLabel = type.replace(/_/g, ' ');
-        if (type.includes('PLAY_ON_DESKTOP')) {
-            taskIcon = '🖥️';
-            taskLabel = `Play On Desktop for ${Math.ceil((t.target || 900) / 60)} minutes`;
-        } else if (type.includes('WATCH_VIDEO_ON_MOBILE')) {
-            taskIcon = '📱';
-            taskLabel = `Watch Video On Mobile for ${Math.ceil((t.target || 0) / 60)} minutes`;
-        } else if (type.includes('WATCH_VIDEO')) {
-            taskIcon = '🎬';
-            taskLabel = `Watch Video On Desktop for ${Math.ceil((t.target || 0) / 60)} minutes`;
-        } else if (type.includes('PLAY_ON_XBOX')) {
-            taskIcon = '🎮';
-            taskLabel = 'Play on Xbox';
-        } else if (type.includes('PLAY_ON_PLAYSTATION')) {
-            taskIcon = '🎮';
-            taskLabel = 'Play on PlayStation';
-        }
-        taskLines.push(`${taskIcon} ${taskLabel}`);
-    }
+    const {
+        cfg,
+        status,
+        gameTitle,
+        publisher,
+        questName,
+        desktopTotal,
+        mobileTotal,
+        totalPct,
+        rewardSummary,
+        taskLines,
+    } = getQuestMeta(selectedQuest, livePercent);
 
     const mainContainer = new ContainerBuilder();
     mainContainer.addTextDisplayComponents(text(`# 🛠️ ${gameTitle}\n### ✨ Quest Overview`));
@@ -397,7 +434,6 @@ function buildQuestDashboardPayload(quests, selectedQuest, opts = {}) {
         ),
     );
 
-    // 4 Buttons: Start Task, Stop Task, Refresh UI, View Quest on Discord
     mainContainer.addActionRowComponents(
         new ActionRowBuilder().addComponents(
             new ButtonBuilder()
@@ -425,17 +461,11 @@ function buildQuestDashboardPayload(quests, selectedQuest, opts = {}) {
     );
 
     const logsContainer = new ContainerBuilder();
-    const now = new Date();
-    const tStr = (d) => [
-        String(d.getHours()).padStart(2, '0'),
-        String(d.getMinutes()).padStart(2, '0'),
-        String(d.getSeconds()).padStart(2, '0'),
-    ].join(':');
-
+    const nowStr = formatClock();
     const defaultLog =
-        `[${tStr(now)}] Selected Quest -> ${questName} (${gameTitle})\n` +
-        `[${tStr(now)}] Status -> ${statusText}\n` +
-        `[${tStr(now)}] Progress -> ${totalPct}% [${progressBar(totalPct)}]`;
+        `[${nowStr}] Selected Quest -> ${questName} (${gameTitle})\n` +
+        `[${nowStr}] Status -> ${statusText}\n` +
+        `[${nowStr}] Progress -> ${totalPct}% [${progressBar(totalPct)}]`;
 
     const logBody = (customLogs || defaultLog).slice(0, 900);
     logsContainer.addTextDisplayComponents(
@@ -444,6 +474,76 @@ function buildQuestDashboardPayload(quests, selectedQuest, opts = {}) {
 
     return {
         components: [mainContainer, logsContainer],
+        flags: MessageFlags.IsComponentsV2,
+    };
+}
+
+// ── UI 2: /questall & q Batch Runner UI (Alag UI) ────────────────────────
+function buildQuestAllItemPayload(quest, opts = {}) {
+    const {
+        index = 0,
+        totalCount = 1,
+        statusText = '⏳ Queued in Batch...',
+        customLogs = '',
+        claimed = 0,
+        livePercent = 0,
+    } = opts;
+
+    const {
+        cfg,
+        gameTitle,
+        publisher,
+        questName,
+        totalPct,
+        rewardSummary,
+        taskLines,
+    } = getQuestMeta(quest, livePercent);
+
+    const batchContainer = new ContainerBuilder();
+    batchContainer.addTextDisplayComponents(
+        text(
+            `# 📦 Batch Quest Solver (${index + 1}/${totalCount})\n` +
+            `### 🎮 ${gameTitle} — ${questName}`,
+        ),
+    );
+
+    let body = '';
+    body += `🎁 **Reward:** ${rewardSummary}\n`;
+    body += `🏢 **Publisher:** ${publisher}\n`;
+    body += `⏳ **Expires:** ${formatRelativeTag(cfg.expires_at)} (${formatDateTag(cfg.expires_at)})\n\n`;
+    body += `**Batch Status:** ${statusText}\n`;
+    body += `**Batch Progress:** \`${totalPct}%\` \`${progressBar(totalPct)}\``;
+    if (claimed > 0) {
+        body += `\n🎁 **Claimed Rewards:** ${claimed}`;
+    }
+    batchContainer.addTextDisplayComponents(text(body));
+
+    batchContainer.addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true));
+    batchContainer.addTextDisplayComponents(
+        text(`**Tasks:** ${taskLines.join('  •  ') || '*Unknown task*'}`),
+    );
+
+    addBannerToContainer(batchContainer, quest);
+
+    batchContainer.addActionRowComponents(
+        new ActionRowBuilder().addComponents(
+            new ButtonBuilder()
+                .setLabel('Open Quest on Discord')
+                .setEmoji('🔗')
+                .setStyle(ButtonStyle.Link)
+                .setURL(`https://discord.com/quests/${quest.id}`),
+        ),
+    );
+
+    const logBox = new ContainerBuilder();
+    const nowStr = formatClock();
+    const fallbackLog = `[${nowStr}] Batch #${index + 1}/${totalCount} -> ${statusText} (${totalPct}%)`;
+    logBox.addTextDisplayComponents(
+        text(`### 🧾 Batch Log — ${gameTitle}\n\`\`\`\n${(customLogs || fallbackLog).slice(0, 800)}\n\`\`\``),
+    );
+
+    return {
+        components: [batchContainer, logBox],
         flags: MessageFlags.IsComponentsV2,
     };
 }
@@ -502,7 +602,7 @@ async function runQuestOne(userId, tokenStore, send) {
     };
 
     const panelMsg = await send(
-        buildQuestDashboardPayload(valid, currentQuest, {
+        buildQuestSinglePanelPayload(valid, currentQuest, {
             statusText: currentStatus,
             customLogs: currentLogs,
             isTaskActive: Boolean(getActiveRun(userId)),
@@ -533,7 +633,7 @@ async function runQuestOne(userId, tokenStore, send) {
             currentStatus = 'Selected — Click Start Task to begin';
             currentLogs = '';
             await panelMsg.edit(
-                buildQuestDashboardPayload(valid, currentQuest, {
+                buildQuestSinglePanelPayload(valid, currentQuest, {
                     statusText: currentStatus,
                     customLogs: currentLogs,
                     isTaskActive: Boolean(getActiveRun(userId)),
@@ -567,7 +667,7 @@ async function runQuestOne(userId, tokenStore, send) {
                     lastUiPct = currentPercent;
                     lastEditTs = nowTs;
                     await panelMsg.edit(
-                        buildQuestDashboardPayload(valid, currentQuest, {
+                        buildQuestSinglePanelPayload(valid, currentQuest, {
                             statusText: currentStatus,
                             customLogs: currentLogs || '[START] Quest solver initialized...',
                             isTaskActive: true,
@@ -619,7 +719,7 @@ async function runQuestOne(userId, tokenStore, send) {
                     currentRunController = null;
                     await refreshLiveQuests();
                     await panelMsg.edit(
-                        buildQuestDashboardPayload(valid, currentQuest, {
+                        buildQuestSinglePanelPayload(valid, currentQuest, {
                             statusText: currentStatus,
                             customLogs: currentLogs,
                             isTaskActive: false,
@@ -639,7 +739,7 @@ async function runQuestOne(userId, tokenStore, send) {
                     ? `${currentLogs ? `${currentLogs}\n` : ''}[STOP] Task stopped via Stop Task button.`
                     : `${currentLogs ? `${currentLogs}\n` : ''}[INFO] No active task running.`;
                 await panelMsg.edit(
-                    buildQuestDashboardPayload(valid, currentQuest, {
+                    buildQuestSinglePanelPayload(valid, currentQuest, {
                         statusText: currentStatus,
                         customLogs: currentLogs,
                         isTaskActive: false,
@@ -654,7 +754,7 @@ async function runQuestOne(userId, tokenStore, send) {
                 await interaction.deferUpdate().catch(() => {});
                 await refreshLiveQuests();
                 await panelMsg.edit(
-                    buildQuestDashboardPayload(valid, currentQuest, {
+                    buildQuestSinglePanelPayload(valid, currentQuest, {
                         statusText: currentStatus,
                         customLogs: currentLogs,
                         isTaskActive: Boolean(getActiveRun(userId)),
@@ -698,11 +798,12 @@ async function runQuestAll(userId, tokenStore, send) {
 
         const percents = valid.map(() => 0);
         const progressMsgs = await Promise.all(
-            valid.map((q) =>
+            valid.map((q, idx) =>
                 send(
-                    buildQuestDashboardPayload(valid, q, {
-                        statusText: '⚙️ Solving Quest...',
-                        isTaskActive: true,
+                    buildQuestAllItemPayload(q, {
+                        index: idx,
+                        totalCount: valid.length,
+                        statusText: '⚙️ Solving in Batch...',
                         livePercent: 0,
                     }),
                 ),
@@ -729,10 +830,11 @@ async function runQuestAll(userId, tokenStore, send) {
                             lastEditTs[i] = nowTs;
                             void progressMsgs[i]
                                 .edit(
-                                    buildQuestDashboardPayload(valid, quest, {
-                                        statusText: '⚙️ Solving Quest...',
+                                    buildQuestAllItemPayload(quest, {
+                                        index: i,
+                                        totalCount: valid.length,
+                                        statusText: '⚙️ Solving in Batch...',
                                         customLogs: questLogs[i].slice(-10).join('\n'),
-                                        isTaskActive: true,
                                         livePercent: percents[i],
                                     }),
                                 )
@@ -748,11 +850,12 @@ async function runQuestAll(userId, tokenStore, send) {
             await Promise.allSettled(
                 valid.map((q, idx) =>
                     progressMsgs[idx].edit(
-                        buildQuestDashboardPayload(valid, q, {
-                            statusText: '🛑 Quest Stopped',
+                        buildQuestAllItemPayload(q, {
+                            index: idx,
+                            totalCount: valid.length,
+                            statusText: '🛑 Batch Stopped',
                             customLogs: questLogs[idx].slice(-10).join('\n') || '[STOP] Cancelled by user.',
-                            isTaskActive: false,
-                            livePercent: percents[idx] > 0 ? percents[idx] : null,
+                            livePercent: percents[idx] > 0 ? percents[idx] : 0,
                         }),
                     ),
                 ),
@@ -771,11 +874,12 @@ async function runQuestAll(userId, tokenStore, send) {
                     ? questResults[idx].reason?.message ?? 'Unknown error'
                     : failLogs.slice(-2).join('\n') || questLogs[idx].slice(-3).join('\n') || 'Could not be completed automatically.';
                 return progressMsgs[idx].edit(
-                    buildQuestDashboardPayload(valid, q, {
-                        statusText: '❌ Quest Failed',
+                    buildQuestAllItemPayload(q, {
+                        index: idx,
+                        totalCount: valid.length,
+                        statusText: '❌ Batch Failed',
                         customLogs: reason,
-                        isTaskActive: false,
-                        livePercent: percents[idx] > 0 ? percents[idx] : null,
+                        livePercent: percents[idx] > 0 ? percents[idx] : 0,
                     }),
                 );
             }),
@@ -797,10 +901,11 @@ async function runQuestAll(userId, tokenStore, send) {
             completed.map((q, i) => {
                 const idx = valid.indexOf(q);
                 return progressMsgs[idx].edit(
-                    buildQuestDashboardPayload(valid, q, {
-                        statusText: '✅ Quest Complete!',
+                    buildQuestAllItemPayload(q, {
+                        index: idx,
+                        totalCount: valid.length,
+                        statusText: '✅ Batch Complete!',
                         customLogs: questLogs[idx].slice(-10).join('\n'),
-                        isTaskActive: false,
                         claimed: i === 0 ? claimed : claimedPer,
                         livePercent: 100,
                     }),
