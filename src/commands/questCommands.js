@@ -12,6 +12,7 @@ import {
     ButtonBuilder,
     ButtonStyle,
     StringSelectMenuBuilder,
+    StringSelectMenuOptionBuilder,
     ComponentType,
     ModalBuilder,
     TextInputBuilder,
@@ -26,11 +27,11 @@ import { PREFIX } from '../utils/config.js';
 // ── Active Quest Run Tracker (per userId) ──────────────────────────────────
 const activeRuns = new Map();
 
-function startUserRun(userId, mode) {
+function startUserRun(userId, mode, questId = null) {
     const prev = activeRuns.get(userId);
     if (prev) prev.controller.abort();
     const controller = new AbortController();
-    activeRuns.set(userId, { controller, mode, startedAt: Date.now() });
+    activeRuns.set(userId, { controller, mode, questId, startedAt: Date.now() });
     return controller;
 }
 
@@ -100,7 +101,30 @@ function formatRelativeTag(v) {
     return `<t:${Math.floor(d.getTime() / 1000)}:R>`;
 }
 
-// 🎯 OFFICIAL QUESTS CDN BANNER & LOGO RESOLVER
+function getTasks(c) {
+    return c?.task_config?.tasks ?? c?.task_config_v2?.tasks ?? {};
+}
+
+function getTaskProgress(type, cfg, status) {
+    if (!status) return 0;
+    const target = Number(cfg?.target ?? 1);
+    if (!Number.isFinite(target) || target <= 0) return 0;
+    const p = status.progress ?? {}, d = status.details ?? {};
+    const en = cfg?.event_name ?? cfg?.type ?? type;
+    const cand = [d[type]?.progress, d[type]?.value, d[en]?.progress, p[type]?.value, p[type]?.progress, p[en]?.value];
+    let cur = 0;
+    for (const item of cand) {
+        if (item == null) continue;
+        const v = typeof item === 'object' ? (item.value ?? item.progress) : item;
+        const n = Number(v);
+        if (Number.isFinite(n)) { cur = Math.max(0, n); break; }
+    }
+    if (status.stream_progress_seconds != null) cur = Math.max(cur, Number(status.stream_progress_seconds) || 0);
+    if (status.video_progress_seconds != null) cur = Math.max(cur, Number(status.video_progress_seconds) || 0);
+    return Math.min(100, Math.floor((cur / target) * 100));
+}
+
+// 🎯 OFFICIAL QUESTS CDN BANNER & THUMBNAIL RESOLVER
 function getQuestMedia(quest) {
     const data = quest?.toJSON?.() ?? {};
     const config = quest?.config ?? data.config ?? {};
@@ -129,17 +153,28 @@ function getQuestMedia(quest) {
         }
     }
 
-    const appId = quest?.application?.id || config.application?.id || data.application?.id || config.application_id;
-    const gameTile = assets.game_tile || config.game_tile;
-    if (!banner && appId && gameTile) {
-        banner = `https://cdn.discordapp.com/app-assets/${appId}/quest-assets/${gameTile}.png`;
-    }
+    const app = quest?.application || config.application || data.application || {};
+    const appId = app.id || config.application_id;
+    const gameTile = typeof assets.game_tile === 'string'
+        ? assets.game_tile.trim()
+        : typeof config.game_tile === 'string'
+        ? config.game_tile.trim()
+        : '';
+    const rawIcon = typeof (app.icon || config.icon) === 'string'
+        ? (app.icon || config.icon).trim()
+        : '';
 
     let thumb = null;
     if (appId && gameTile) {
-        thumb = `https://cdn.discordapp.com/app-assets/${appId}/quest-assets/${gameTile}.png`;
-    } else {
-        thumb = banner;
+        thumb = gameTile.startsWith('http')
+            ? gameTile
+            : gameTile.startsWith('quests/')
+            ? `https://cdn.discordapp.com/${gameTile}`
+            : `https://cdn.discordapp.com/app-assets/${appId}/quest-assets/${gameTile}.png`;
+    } else if (appId && rawIcon) {
+        thumb = rawIcon.startsWith('http')
+            ? rawIcon
+            : `https://cdn.discordapp.com/app-icons/${appId}/${rawIcon}.png?size=512`;
     }
 
     return { banner, thumb };
@@ -158,7 +193,7 @@ function addBannerToContainer(container, quest) {
     }
 }
 
-// ── UI Builders (ContainerBuilder Box — No Accent Color Line) ────────────
+// ── UI Builders (Clean Container Box — No Accent Line) ─────────────────────
 
 function buildLinkModal() {
     const modal = new ModalBuilder()
@@ -200,7 +235,10 @@ function buildNoQuestsCard() {
     const c = new ContainerBuilder();
     c.addTextDisplayComponents(
         text(
-            `# 🔍 No Quests Available\nThere are no active, uncompleted quests on your account right now.\n\n-# 🔔 Use \`${PREFIX}autoquest\` to auto-complete quests when they drop`,
+            `# 🔍 No Quests Available\n\n` +
+            `📑 There are no active, uncompleted quests on your account right now.\n\n` +
+            `⚙️ New quests drop periodically — check back later!\n\n` +
+            `-# 🔔 Use \`${PREFIX}autoquest\` to auto-complete quests when they drop`,
         ),
     );
     return { components: [c], flags: MessageFlags.IsComponentsV2 };
@@ -230,215 +268,200 @@ function buildErrorCard(err) {
     return { components: [c], flags: MessageFlags.IsComponentsV2 };
 }
 
-function buildQuestSelectCard(quests) {
-    const ICONS = {
-        PLAY_ON_DESKTOP: '🖥️',
-        WATCH_VIDEO: '🎬',
-        STREAM_ON_DESKTOP: '📺',
-        PLAY_ACTIVITY: '🎮',
-        WATCH_VIDEO_ON_MOBILE: '📱',
-    };
+function buildQuestDashboardPayload(quests, selectedQuest, opts = {}) {
+    const {
+        statusText = 'Idle — Ready to start',
+        customLogs = '',
+        isTaskActive = false,
+        claimed = 0,
+    } = opts;
 
-    const lines = quests.map((q, i) => {
-        const tasks = (q.config.task_config ?? q.config.task_config_v2)?.tasks ?? {};
-        const taskKey = Object.keys(tasks)[0] ?? '';
-        const icon = ICONS[taskKey] ?? '⚙️';
-        return `**${i + 1}.** ${icon} **${q.config.messages.quest_name}**\n> *${q.config.messages.game_title}*  •  Expires ${formatRelativeTag(q.config.expires_at)}`;
-    }).join('\n\n');
-
-    const menu = new StringSelectMenuBuilder()
-        .setCustomId(`quest_select_${Date.now()}`)
-        .setPlaceholder('Pick a quest...')
-        .addOptions(
-            quests.map((q) => {
-                const tasks = (q.config.task_config ?? q.config.task_config_v2)?.tasks ?? {};
-                const taskKey = Object.keys(tasks)[0] ?? '';
-                return {
-                    label: shorten(`${q.config.messages.game_title}: ${q.config.messages.quest_name}`, 95),
-                    description: shorten(q.config.messages.game_title, 100),
-                    value: String(q.id),
-                    emoji: ICONS[taskKey] ?? '⚙️',
-                };
-            }),
-        );
-
-    const c = new ContainerBuilder();
-    c.addTextDisplayComponents(
-        text(`# 🎮 ${quests.length} Quest${quests.length !== 1 ? 's' : ''} Available\n${lines}\n\n*Use the dropdown below to pick one.*`),
-    );
-    addBannerToContainer(c, quests[0]);
-    c.addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true));
-    c.addActionRowComponents(new ActionRowBuilder().addComponents(menu));
-    return { components: [c], flags: MessageFlags.IsComponentsV2 };
-}
-
-function buildQuestInfoCard(quest, phase, claimed = 0, failReason = '') {
-    const cfg = quest.config ?? {};
+    const cfg = selectedQuest.config ?? {};
     const msgs = cfg.messages ?? {};
+    const tasks = getTasks(cfg);
+    const status = selectedQuest.userStatus ?? {};
+    const { thumb } = getQuestMedia(selectedQuest);
+
     const gameTitle = msgs.game_title || cfg.application?.name || 'Unknown Game';
     const publisher = msgs.game_publisher || 'Unknown Publisher';
     const questName = msgs.quest_name || 'Discord Quest';
-    const { thumb } = getQuestMedia(quest);
 
-    const TASK_META = {
-        PLAY_ON_DESKTOP:       { icon: '🖥️', label: 'Play on Desktop' },
-        WATCH_VIDEO:           { icon: '🎬', label: 'Watch Video' },
-        STREAM_ON_DESKTOP:     { icon: '📺', label: 'Stream on Desktop' },
-        PLAY_ACTIVITY:         { icon: '🎮', label: 'Play Activity' },
-        WATCH_VIDEO_ON_MOBILE: { icon: '📱', label: 'Watch Video on Mobile' },
-    };
+    const platformProgress = {};
+    for (const t of Object.keys(tasks)) {
+        platformProgress[t] = getTaskProgress(t, tasks[t], status);
+    }
+    const desktopKeys = Object.keys(platformProgress).filter((k) => !k.includes('MOBILE'));
+    const mobileKeys = Object.keys(platformProgress).filter((k) => k.includes('MOBILE'));
+    const desktopTotal = desktopKeys.length ? Math.max(...desktopKeys.map((k) => platformProgress[k])) : 0;
+    const mobileTotal = mobileKeys.length ? Math.max(...mobileKeys.map((k) => platformProgress[k])) : 0;
+    const totalPct = Math.max(desktopTotal, mobileTotal);
 
-    const taskLines = Object.entries((cfg.task_config ?? cfg.task_config_v2)?.tasks ?? {}).map(([type, task]) => {
-        const meta = TASK_META[type] ?? { icon: '⚙️', label: type };
-        let dur = '';
-        if (type === 'PLAY_ON_DESKTOP' || type === 'STREAM_ON_DESKTOP') {
-            dur = `  •  **${Math.ceil((task.target || 0) / 60)} min**`;
-        } else if (type === 'WATCH_VIDEO' || type === 'WATCH_VIDEO_ON_MOBILE') {
-            const s = task.target || 0;
-            dur = s >= 60 ? `  •  **${Math.ceil(s / 60)} min**` : `  •  **${s}s**`;
+    const rewardsList = cfg.rewards_config?.rewards ?? [];
+    const rewardTexts = rewardsList.map((r) => {
+        const rName = r.messages?.name || 'Reward';
+        if (r.orb_quantity) return `${r.orb_quantity} Orbs`;
+        if (r.quantity) return `${r.quantity}d Nitro`;
+        return rName;
+    });
+    const rewardSummary = rewardTexts.length ? rewardTexts.join(', ') : 'Exclusive Reward';
+
+    const seenT = new Set();
+    const taskLines = [];
+    for (const type of Object.keys(tasks)) {
+        const base = type.replace(/_\d+$/, '');
+        if (seenT.has(base)) continue;
+        seenT.add(base);
+        const t = tasks[type];
+
+        let taskIcon = '⚙️';
+        let taskLabel = type.replace(/_/g, ' ');
+        if (type.includes('PLAY_ON_DESKTOP')) {
+            taskIcon = '🖥️';
+            taskLabel = `Play On Desktop for ${Math.ceil((t.target || 900) / 60)} minutes`;
+        } else if (type.includes('WATCH_VIDEO_ON_MOBILE')) {
+            taskIcon = '📱';
+            taskLabel = `Watch Video On Mobile for ${Math.ceil((t.target || 0) / 60)} minutes`;
+        } else if (type.includes('WATCH_VIDEO')) {
+            taskIcon = '🎬';
+            taskLabel = `Watch Video On Desktop for ${Math.ceil((t.target || 0) / 60)} minutes`;
+        } else if (type.includes('PLAY_ON_XBOX')) {
+            taskIcon = '🎮';
+            taskLabel = 'Play on Xbox';
+        } else if (type.includes('PLAY_ON_PLAYSTATION')) {
+            taskIcon = '🎮';
+            taskLabel = 'Play on PlayStation';
         }
-        return `${meta.icon} ${meta.label}${dur}${phase === 'done' ? '  ✅' : ''}`;
-    });
+        taskLines.push(`${taskIcon} ${taskLabel}`);
+    }
 
-    const rewardLines = (cfg.rewards_config?.rewards ?? []).map((r) => {
-        let line = `**${r.messages?.name || 'Reward'}**`;
-        if (r.orb_quantity) line += `  ✦ *(${r.orb_quantity} Orbs)*`;
-        else if (r.quantity) line += `  *(${r.quantity}d Nitro)*`;
-        return line;
-    });
-
-    const expiresEpoch = Math.floor(new Date(cfg.expires_at).getTime() / 1000);
-    const daysLeft = Math.max(0, Math.ceil((new Date(cfg.expires_at).getTime() - Date.now()) / 86400000));
-
-    const PHASE = {
-        starting: { title: '⚙️  Solving Quest...', bar: '`░░░░░░░░░░`  **0%**  —  *Working on it...*' },
-        done:     { title: '✅  Quest Complete!',   bar: '`██████████`  **100%**' },
-        stopped:  { title: '🛑  Quest Stopped',     bar: '`▒▒▒▒▒▒▒▒▒▒`  **Stopped by user**' },
-        failed:   { title: '❌  Quest Failed',      bar: '' },
-    };
-
-    const p = PHASE[phase] ?? PHASE.failed;
-    const progressText = phase === 'failed' && failReason
-        ? `\`░░░░░░░░░░\`  **0%**\n\`\`\`\n${failReason.slice(0, 300)}\n\`\`\``
-        : p.bar;
-
-    const footerNote = phase === 'done' && claimed > 0
-        ? `-# 🎁 ${claimed} reward(s) claimed`
-        : phase === 'starting'
-        ? `-# Quest Bot  •  Use ${PREFIX}stop to cancel`
-        : phase === 'stopped'
-        ? `-# Cancelled via ${PREFIX}stop`
-        : phase === 'failed'
-        ? `-# Requires manual completion in the Discord app`
-        : '';
-
-    const c = new ContainerBuilder();
-
-    const headerText = text(`# ${p.title}\n### ${questName}\n*${gameTitle}*  •  ${publisher}`);
+    const mainContainer = new ContainerBuilder();
+    const header = text(`# 🛠️ ${gameTitle}\n### ✨ Quest Overview`);
     if (thumb && thumb.startsWith('https://')) {
-        c.addSectionComponents(
+        mainContainer.addSectionComponents(
             new SectionBuilder()
-                .addTextDisplayComponents(headerText)
+                .addTextDisplayComponents(header)
                 .setThumbnailAccessory(new ThumbnailBuilder().setURL(thumb)),
         );
     } else {
-        c.addTextDisplayComponents(headerText);
+        mainContainer.addTextDisplayComponents(header);
     }
 
-    c.addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true));
+    let overview = '';
+    overview += `🎁 **Reward:** ${rewardSummary} ✨\n`;
+    overview += `🟢 **Game:** ${gameTitle}\n`;
+    overview += `📋 **Publisher:** ${publisher}\n`;
+    overview += `📌 **Quest:** ${questName}\n`;
+    overview += `📅 **Enrolled At:** ${formatDateTag(status.enrolled_at)}\n`;
+    overview += `➡️ **Expires At:** ${formatDateTag(cfg.expires_at)} (${formatRelativeTag(cfg.expires_at)})\n\n`;
+    overview += `### 📊 Live Progress\n`;
+    overview += `**Status:** ${statusText}\n`;
+    overview += `**Progress:** \`${totalPct}%\` \`${progressBar(totalPct)}\`\n`;
+    overview += `-# 🖥️ **Web/Desktop**: ${desktopTotal}%  •  📱 **Mobile**: ${mobileTotal}%`;
+    if (claimed > 0) {
+        overview += `\n-# 🎁 **Claimed Rewards:** ${claimed}`;
+    }
+    mainContainer.addTextDisplayComponents(text(overview));
 
-    c.addTextDisplayComponents(
-        text(
-            `📋 **Task**\n${taskLines.join('\n') || '*Unknown task*'}\n\n` +
-            `📅 **Expires**  <t:${expiresEpoch}:R>  *(${daysLeft}d left)*\n\n` +
-            `📊 **Progress**\n${progressText || '`░░░░░░░░░░`  0%'}\n\n` +
-            `🎁 **Reward**\n${rewardLines.join('\n') || '*No rewards listed*'}`,
+    mainContainer.addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true));
+    mainContainer.addTextDisplayComponents(
+        text(`### 📋 Tasks Required:\n${taskLines.join('\n') || '*Unknown task*'}`),
+    );
+
+    addBannerToContainer(mainContainer, selectedQuest);
+
+    const menuOptions = quests.slice(0, 25).map((q) => {
+        const qTasks = getTasks(q.config);
+        const hasMobile = Object.keys(qTasks).some((t) => t.includes('MOBILE'));
+        const qName = q.config?.messages?.quest_name || 'Discord Quest';
+        const qGame = q.config?.messages?.game_title || q.config?.application?.name || 'Unknown Game';
+        const opt = new StringSelectMenuOptionBuilder()
+            .setLabel(shorten(`${hasMobile ? '[Mobile] ' : '[Desktop] '}${qGame}: ${qName}`, 95))
+            .setValue(String(q.id))
+            .setDescription(shorten(`${qGame} • Expires ${formatDateTag(q.config?.expires_at)}`, 100))
+            .setEmoji(hasMobile ? '📱' : '🖥️');
+        if (String(q.id) === String(selectedQuest.id)) {
+            opt.setDefault(true);
+        }
+        return opt;
+    });
+
+    mainContainer.addActionRowComponents(
+        new ActionRowBuilder().addComponents(
+            new StringSelectMenuBuilder()
+                .setCustomId('quest_select_menu')
+                .setPlaceholder(shorten(`${gameTitle}: ${questName}`, 100))
+                .addOptions(menuOptions),
         ),
     );
 
-    addBannerToContainer(c, quest);
-
-    c.addActionRowComponents(
+    // 4 Buttons: Start Task, Stop Task, Refresh UI, View Quest on Discord
+    mainContainer.addActionRowComponents(
         new ActionRowBuilder().addComponents(
             new ButtonBuilder()
-                .setLabel(`View ${gameTitle} Quest on Discord`)
+                .setCustomId('quest_btn_start')
+                .setLabel(isTaskActive ? 'Task Running...' : 'Start Task')
+                .setEmoji('▶️')
+                .setStyle(isTaskActive ? ButtonStyle.Secondary : ButtonStyle.Success)
+                .setDisabled(Boolean(isTaskActive)),
+            new ButtonBuilder()
+                .setCustomId('quest_btn_stop')
+                .setLabel('Stop Task')
+                .setEmoji('⏹️')
+                .setStyle(ButtonStyle.Danger),
+            new ButtonBuilder()
+                .setCustomId('quest_btn_refresh')
+                .setLabel('Refresh UI')
+                .setEmoji('🔄')
+                .setStyle(ButtonStyle.Secondary),
+            new ButtonBuilder()
+                .setLabel(`View ${gameTitle} Quest`)
+                .setEmoji('🔗')
                 .setStyle(ButtonStyle.Link)
-                .setURL(`https://discord.com/quests/${quest.id}`),
+                .setURL(`https://discord.com/quests/${selectedQuest.id}`),
         ),
     );
 
-    if (footerNote) {
-        c.addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true));
-        c.addTextDisplayComponents(text(footerNote));
-    }
+    const logsContainer = new ContainerBuilder();
+    const now = new Date();
+    const tStr = (d) => [
+        String(d.getHours()).padStart(2, '0'),
+        String(d.getMinutes()).padStart(2, '0'),
+        String(d.getSeconds()).padStart(2, '0'),
+    ].join(':');
 
-    return { components: [c], flags: MessageFlags.IsComponentsV2 };
+    const defaultLog =
+        `[${tStr(now)}] Selected Quest -> ${questName} (${gameTitle})\n` +
+        `[${tStr(now)}] Status -> ${statusText}\n` +
+        `[${tStr(now)}] Progress -> ${totalPct}% [${progressBar(totalPct)}]`;
+
+    const logBody = (customLogs || defaultLog).slice(0, 900);
+    logsContainer.addTextDisplayComponents(
+        text(`### 📋 ${gameTitle} Solver Status Logs\n\`\`\`prolog\n${logBody}\n\`\`\``),
+    );
+
+    return {
+        components: [mainContainer, logsContainer],
+        flags: MessageFlags.IsComponentsV2,
+    };
 }
 
-// ── Quest Runners ──────────────────────────────────────────────────────────
+// ── Quest Command Runners ──────────────────────────────────────────────────
 
 async function runQuestOne(userId, tokenStore, send) {
     const token = tokenStore.get(userId);
-    if (!token) { await send(buildLinkPrompt()); return false; }
-
-    const controller = startUserRun(userId, 'one');
-    const { signal } = controller;
+    if (!token) {
+        await send(buildLinkPrompt());
+        return false;
+    }
 
     const qc = new QuestClient(token);
+    let manager;
+    let valid;
+
     try {
-        const manager = await qc.fetchQuests();
-        if (signal.aborted) return false;
-
-        const valid = manager.filterQuestsValid();
-        if (valid.length === 0) { await send(buildNoQuestsCard()); return false; }
-
-        const selMsg = await send(buildQuestSelectCard(valid));
-
-        let selectedId;
-        try {
-            const interaction = await selMsg.awaitMessageComponent({
-                filter: (i) => i.user.id === userId,
-                time: 60_000,
-                componentType: ComponentType.StringSelect,
-            });
-            await interaction.deferUpdate();
-            selectedId = interaction.values[0];
-        } catch {
-            const c = new ContainerBuilder();
-            c.addTextDisplayComponents(text(`# ⏱️ Timed Out\nNo quest was selected within 60 seconds. Run \`${PREFIX}quest\` again.`));
-            await selMsg.edit({ components: [c], flags: MessageFlags.IsComponentsV2 });
-            return false;
-        }
-
-        const quest = valid.find((q) => String(q.id) === String(selectedId)) ?? valid[0];
-
-        if (signal.aborted) {
-            await selMsg.edit(buildQuestInfoCard(quest, 'stopped')).catch(() => {});
-            return false;
-        }
-
-        await selMsg.edit(buildQuestInfoCard(quest, 'starting')).catch(() => {});
-
-        const logs = [];
-        const log = (m) => { console.log(m); logs.push(m); };
-        const questDone = await manager.doingQuest(quest, log, signal);
-
-        if (signal.aborted) {
-            await selMsg.edit(buildQuestInfoCard(quest, 'stopped')).catch(() => {});
-            return false;
-        }
-
-        if (!questDone) {
-            const failReason = logs.filter((l) => l.startsWith('[FAIL]')).slice(-2).join('\n') || logs.slice(-3).join('\n') || 'Could not be completed automatically.';
-            await selMsg.edit(buildQuestInfoCard(quest, 'failed', 0, failReason)).catch(() => {});
-            return false;
-        }
-
-        const claimed = await manager.claimRewards(log).catch(() => 0);
-        await selMsg.edit(buildQuestInfoCard(quest, 'done', claimed)).catch(() => {});
-        return true;
+        manager = await qc.fetchQuests();
+        valid = manager.filterQuestsValid();
     } catch (err) {
-        if (signal.aborted || err?.name === 'AbortError') return false;
         const msg = err?.message ?? String(err);
         if (msg.includes('401') && tokenStore.has(userId)) {
             tokenStore.remove(userId);
@@ -448,14 +471,184 @@ async function runQuestOne(userId, tokenStore, send) {
             await send(buildErrorCard(err)).catch(() => {});
         }
         return false;
-    } finally {
-        clearUserRun(userId, controller);
     }
+
+    if (!valid || valid.length === 0) {
+        await send(buildNoQuestsCard());
+        return false;
+    }
+
+    let currentQuest = valid[0];
+    let currentLogs = '';
+    let currentStatus = 'Ready — Click Start Task or pick a quest';
+    let currentClaimed = 0;
+    let currentRunController = null;
+
+    const refreshLiveQuests = async () => {
+        try {
+            const freshManager = await qc.fetchQuests();
+            const freshValid = freshManager.filterQuestsValid();
+            if (freshValid.length > 0) {
+                manager = freshManager;
+                valid = freshValid;
+                const matched = valid.find((q) => String(q.id) === String(currentQuest.id));
+                if (matched) currentQuest = matched;
+            }
+        } catch {}
+    };
+
+    const panelMsg = await send(
+        buildQuestDashboardPayload(valid, currentQuest, {
+            statusText: currentStatus,
+            customLogs: currentLogs,
+            isTaskActive: Boolean(getActiveRun(userId)),
+            claimed: currentClaimed,
+        }),
+    );
+
+    const collector = panelMsg.createMessageComponentCollector({
+        time: 10 * 60_000,
+    });
+
+    collector.on('collect', async (interaction) => {
+        if (interaction.user.id !== userId) {
+            await interaction.reply({
+                content: 'Only the command user can interact with this quest panel.',
+                flags: MessageFlags.Ephemeral,
+            }).catch(() => {});
+            return;
+        }
+
+        if (interaction.componentType === ComponentType.StringSelect && interaction.customId === 'quest_select_menu') {
+            await interaction.deferUpdate().catch(() => {});
+            const pickedId = interaction.values[0];
+            currentQuest = valid.find((q) => String(q.id) === String(pickedId)) ?? valid[0];
+            currentClaimed = 0;
+            currentStatus = 'Selected — Click Start Task to begin';
+            currentLogs = '';
+            await panelMsg.edit(
+                buildQuestDashboardPayload(valid, currentQuest, {
+                    statusText: currentStatus,
+                    customLogs: currentLogs,
+                    isTaskActive: Boolean(getActiveRun(userId)),
+                    claimed: currentClaimed,
+                }),
+            ).catch(() => {});
+            return;
+        }
+
+        if (interaction.componentType === ComponentType.Button) {
+            if (interaction.customId === 'quest_btn_start') {
+                await interaction.deferUpdate().catch(() => {});
+                if (getActiveRun(userId)) return;
+
+                const controller = startUserRun(userId, 'one', currentQuest.id);
+                currentRunController = controller;
+                const { signal } = controller;
+
+                currentClaimed = 0;
+                currentStatus = '⚙️ Solving Quest...';
+                const logs = [];
+                const log = (m) => {
+                    console.log(m);
+                    logs.push(String(m));
+                    currentLogs = logs.slice(-12).join('\n');
+                };
+
+                await panelMsg.edit(
+                    buildQuestDashboardPayload(valid, currentQuest, {
+                        statusText: currentStatus,
+                        customLogs: currentLogs || '[START] Quest solver initialized...',
+                        isTaskActive: true,
+                        claimed: currentClaimed,
+                    }),
+                ).catch(() => {});
+
+                try {
+                    const done = await manager.doingQuest(currentQuest, log, signal);
+                    if (signal.aborted) {
+                        currentStatus = '🛑 Quest Stopped';
+                        currentLogs = (currentLogs ? `${currentLogs}\n` : '') + '[STOP] Cancelled by user.';
+                    } else if (!done) {
+                        currentStatus = '❌ Quest Failed';
+                        const failLine = logs.filter((l) => l.startsWith('[FAIL]')).slice(-2).join('\n');
+                        if (failLine) currentLogs = `${currentLogs}\n${failLine}`;
+                    } else {
+                        const claimed = await manager.claimRewards(log).catch(() => 0);
+                        currentClaimed = Number(claimed) || 0;
+                        currentStatus = '✅ Quest Complete!';
+                    }
+                } catch (err) {
+                    if (signal.aborted || err?.name === 'AbortError') {
+                        currentStatus = '🛑 Quest Stopped';
+                    } else {
+                        currentStatus = '❌ Quest Error';
+                        currentLogs = `${currentLogs}\n[ERROR] ${err?.message ?? String(err)}`.trim();
+                    }
+                } finally {
+                    clearUserRun(userId, controller);
+                    currentRunController = null;
+                    await refreshLiveQuests();
+                    await panelMsg.edit(
+                        buildQuestDashboardPayload(valid, currentQuest, {
+                            statusText: currentStatus,
+                            customLogs: currentLogs,
+                            isTaskActive: false,
+                            claimed: currentClaimed,
+                        }),
+                    ).catch(() => {});
+                }
+                return;
+            }
+
+            if (interaction.customId === 'quest_btn_stop') {
+                await interaction.deferUpdate().catch(() => {});
+                const stopped = stopUserRun(userId);
+                currentStatus = stopped ? '🛑 Quest Stopped' : '⚪ Idle';
+                currentLogs = stopped
+                    ? `${currentLogs ? `${currentLogs}\n` : ''}[STOP] Task stopped via Stop Task button.`
+                    : `${currentLogs ? `${currentLogs}\n` : ''}[INFO] No active task running.`;
+                await panelMsg.edit(
+                    buildQuestDashboardPayload(valid, currentQuest, {
+                        statusText: currentStatus,
+                        customLogs: currentLogs,
+                        isTaskActive: false,
+                        claimed: currentClaimed,
+                    }),
+                ).catch(() => {});
+                return;
+            }
+
+            if (interaction.customId === 'quest_btn_refresh') {
+                await interaction.deferUpdate().catch(() => {});
+                await refreshLiveQuests();
+                await panelMsg.edit(
+                    buildQuestDashboardPayload(valid, currentQuest, {
+                        statusText: currentStatus,
+                        customLogs: currentLogs,
+                        isTaskActive: Boolean(getActiveRun(userId)),
+                        claimed: currentClaimed,
+                    }),
+                ).catch(() => {});
+            }
+        }
+    });
+
+    collector.on('end', () => {
+        if (currentRunController) {
+            clearUserRun(userId, currentRunController);
+        }
+    });
+
+    return true;
 }
 
 async function runQuestAll(userId, tokenStore, send) {
     const token = tokenStore.get(userId);
-    if (!token) { await send(buildLinkPrompt()); return false; }
+    if (!token) {
+        await send(buildLinkPrompt());
+        return false;
+    }
 
     const controller = startUserRun(userId, 'all');
     const { signal } = controller;
@@ -466,21 +659,44 @@ async function runQuestAll(userId, tokenStore, send) {
         if (signal.aborted) return false;
 
         const valid = manager.filterQuestsValid();
-        if (valid.length === 0) { await send(buildNoQuestsCard()); return false; }
+        if (valid.length === 0) {
+            await send(buildNoQuestsCard());
+            return false;
+        }
 
-        const progressMsgs = await Promise.all(valid.map((q) => send(buildQuestInfoCard(q, 'starting'))));
+        const progressMsgs = await Promise.all(
+            valid.map((q) =>
+                send(
+                    buildQuestDashboardPayload(valid, q, {
+                        statusText: '⚙️ Solving Quest...',
+                        isTaskActive: true,
+                    }),
+                ),
+            ),
+        );
 
         const questLogs = valid.map(() => []);
         const questResults = await Promise.allSettled(
             valid.map((quest, i) => {
-                const log = (m) => { console.log(m); questLogs[i].push(m); };
+                const log = (m) => {
+                    console.log(m);
+                    questLogs[i].push(String(m));
+                };
                 return manager.doingQuest(quest, log, signal);
             }),
         );
 
         if (signal.aborted) {
             await Promise.allSettled(
-                valid.map((q, idx) => progressMsgs[idx].edit(buildQuestInfoCard(q, 'stopped'))),
+                valid.map((q, idx) =>
+                    progressMsgs[idx].edit(
+                        buildQuestDashboardPayload(valid, q, {
+                            statusText: '🛑 Quest Stopped',
+                            customLogs: questLogs[idx].slice(-10).join('\n') || '[STOP] Cancelled by user.',
+                            isTaskActive: false,
+                        }),
+                    ),
+                ),
             );
             return false;
         }
@@ -488,18 +704,28 @@ async function runQuestAll(userId, tokenStore, send) {
         const completed = valid.filter((_, i) => questResults[i].status === 'fulfilled' && questResults[i].value === true);
         const skipped = valid.filter((_, i) => questResults[i].status === 'rejected' || (questResults[i].status === 'fulfilled' && questResults[i].value === false));
 
-        await Promise.allSettled(skipped.map((q) => {
-            const idx = valid.indexOf(q);
-            const failLogs = questLogs[idx].filter((l) => l.startsWith('[FAIL]'));
-            const reason = questResults[idx].status === 'rejected'
-                ? questResults[idx].reason?.message ?? 'Unknown error'
-                : failLogs.slice(-2).join('\n') || questLogs[idx].slice(-3).join('\n') || 'Could not be completed automatically.';
-            return progressMsgs[idx].edit(buildQuestInfoCard(q, 'failed', 0, reason));
-        }));
+        await Promise.allSettled(
+            skipped.map((q) => {
+                const idx = valid.indexOf(q);
+                const failLogs = questLogs[idx].filter((l) => l.startsWith('[FAIL]'));
+                const reason = questResults[idx].status === 'rejected'
+                    ? questResults[idx].reason?.message ?? 'Unknown error'
+                    : failLogs.slice(-2).join('\n') || questLogs[idx].slice(-3).join('\n') || 'Could not be completed automatically.';
+                return progressMsgs[idx].edit(
+                    buildQuestDashboardPayload(valid, q, {
+                        statusText: '❌ Quest Failed',
+                        customLogs: reason,
+                        isTaskActive: false,
+                    }),
+                );
+            }),
+        );
 
         if (completed.length === 0) {
             const c = new ContainerBuilder();
-            c.addTextDisplayComponents(text(`# ⚠️ No Quests Auto-Completed\nAll quests require manual completion via the Discord desktop or mobile app.`));
+            c.addTextDisplayComponents(
+                text(`# ⚠️ No Quests Auto-Completed\nAll quests require manual completion via the Discord desktop or mobile app.`),
+            );
             await send({ components: [c], flags: MessageFlags.IsComponentsV2 });
             return false;
         }
@@ -507,10 +733,19 @@ async function runQuestAll(userId, tokenStore, send) {
         const claimed = await manager.claimRewards(console.log).catch(() => 0);
         const claimedPer = completed.length > 0 ? Math.floor(claimed / completed.length) : 0;
 
-        await Promise.allSettled(completed.map((q, i) => {
-            const idx = valid.indexOf(q);
-            return progressMsgs[idx].edit(buildQuestInfoCard(q, 'done', i === 0 ? claimed : claimedPer));
-        }));
+        await Promise.allSettled(
+            completed.map((q, i) => {
+                const idx = valid.indexOf(q);
+                return progressMsgs[idx].edit(
+                    buildQuestDashboardPayload(valid, q, {
+                        statusText: '✅ Quest Complete!',
+                        customLogs: questLogs[idx].slice(-10).join('\n'),
+                        isTaskActive: false,
+                        claimed: i === 0 ? claimed : claimedPer,
+                    }),
+                );
+            }),
+        );
         return true;
     } catch (err) {
         if (signal.aborted || err?.name === 'AbortError') return false;
@@ -530,13 +765,19 @@ async function runQuestAll(userId, tokenStore, send) {
 
 async function runQuestList(userId, tokenStore, send) {
     const token = tokenStore.get(userId);
-    if (!token) { await send(buildLinkPrompt()); return; }
+    if (!token) {
+        await send(buildLinkPrompt());
+        return;
+    }
 
     const qc = new QuestClient(token);
     try {
         const manager = await qc.fetchQuests();
         const all = manager.list();
-        if (all.length === 0) { await send(buildNoQuestsCard()); return; }
+        if (all.length === 0) {
+            await send(buildNoQuestsCard());
+            return;
+        }
 
         const TASK_META = {
             PLAY_ON_DESKTOP:       { icon: '🖥️', label: 'Play on Desktop' },
@@ -723,7 +964,7 @@ async function runAutoquestToggle(userId, tokenStore, replyFn) {
 // ── Slash + Prefix exports ─────────────────────────────────────────────────
 
 export const questCmd = {
-    data: new SlashCommandBuilder().setName('quest').setDescription('Pick and complete one Discord quest'),
+    data: new SlashCommandBuilder().setName('quest').setDescription('Open the quest panel and complete a Discord quest'),
     prefix: 'quest',
     async execute(interaction, client) {
         await interaction.deferReply();
