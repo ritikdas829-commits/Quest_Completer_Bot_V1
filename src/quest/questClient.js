@@ -4,7 +4,7 @@ import { QuestManager } from './questManager.js';
 const BASE_URL = 'https://discord.com/api/v10';
 const BASE_URL_V9 = 'https://discord.com/api/v9';
 const RETRYABLE = new Set([429, 500, 502, 503, 504]);
-const NON_RETRYABLE_AUTH = new Set([401, 403]);
+const NON_RETRYABLE_STATUS = new Set([400, 401, 403, 404, 405]);
 const MAX_RETRIES = 4;
 
 function sleep(ms) {
@@ -12,6 +12,7 @@ function sleep(ms) {
 }
 
 export function isAuthStatusError(err) {
+    if (err?.status === 401 || err?.status === 403) return true;
     const msg = String(err?.message ?? err ?? '');
     return /\b(401|403)\b/.test(msg);
 }
@@ -31,7 +32,12 @@ export class QuestClient {
     #buildHeaders() {
         const superProps = Buffer.from(JSON.stringify(Constants.Properties)).toString('base64');
         const locale = Constants.Properties.system_locale || 'en-US';
-        const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+        let timezone = 'UTC';
+        try {
+            timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+        } catch {
+            timezone = 'UTC';
+        }
         const platform = Constants.Properties.os || 'Windows';
 
         return {
@@ -56,9 +62,8 @@ export class QuestClient {
         };
     }
 
-    async #parseResponseBody(res) {
-        const rawText = await res.text();
-        if (!rawText) return null;
+    #parseTextBody(rawText) {
+        if (!rawText || !rawText.trim()) return null;
         try {
             return JSON.parse(rawText);
         } catch {
@@ -68,7 +73,9 @@ export class QuestClient {
 
     async #request(method, path, body, query) {
         if (!this.#token) {
-            throw new Error(`401: Missing token for ${method} ${path}`);
+            const err = new Error(`401: Missing token for ${method} ${path}`);
+            err.status = 401;
+            throw err;
         }
 
         const url = `${BASE_URL}${path}${query ? `?${query}` : ''}`;
@@ -100,19 +107,23 @@ export class QuestClient {
                 }
             }
 
+            const rawText = await res.text().catch(() => '');
+
             if (!res.ok) {
-                const text = await res.text().catch(() => '');
-                if (NON_RETRYABLE_AUTH.has(res.status)) {
-                    throw new Error(`${res.status}: ${res.statusText} — ${text}`);
-                }
-                if (RETRYABLE.has(res.status) && attempt < MAX_RETRIES) {
+                if (!NON_RETRYABLE_STATUS.has(res.status) && RETRYABLE.has(res.status) && attempt < MAX_RETRIES) {
                     await sleep((2 ** attempt) * 1500);
                     continue;
                 }
-                throw new Error(`${res.status}: ${res.statusText} — ${text}`);
+                const allowHdr = res.headers.get('allow') ?? 'none';
+                const errMsg = `[HTTP ${res.status}] ${method} ${path} | Allow=${allowHdr} | Body=${rawText.slice(0, 300)}`;
+                console.error(errMsg);
+                const err = new Error(errMsg);
+                err.status = res.status;
+                throw err;
             }
 
-            return this.#parseResponseBody(res);
+            if (res.status === 204) return null;
+            return this.#parseTextBody(rawText);
         }
 
         throw new Error(`Max retries exceeded for ${method} ${path}`);
@@ -134,9 +145,13 @@ export class QuestClient {
                 headers: this.#buildHeaders(),
                 body: body !== undefined ? JSON.stringify(body) : undefined,
             });
-            return { status: res.status, text: await res.text() };
+            return {
+                status: res.status,
+                allow: res.headers.get('allow') ?? 'none',
+                text: await res.text(),
+            };
         } catch (err) {
-            return { status: 0, text: err?.message ?? 'network error' };
+            return { status: 0, allow: 'none', text: err?.message ?? 'network error' };
         }
     }
 
