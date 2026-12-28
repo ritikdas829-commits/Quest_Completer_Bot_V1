@@ -22,6 +22,9 @@ import { TokenStore } from '../quest/tokenStore.js';
 import { enableAutoquest, disableAutoquest, isAutoquestEnabled } from '../quest/autoquestStore.js';
 import { PREFIX } from '../utils/config.js';
 
+const BATCH_CONCURRENCY = 2;
+const BATCH_STEP_DELAY_MS = 450;
+
 // ── Active Quest Run Tracker (per userId) ──────────────────────────────────
 const activeRuns = new Map();
 
@@ -55,6 +58,77 @@ export function getActiveRun(userId) {
 // ── TokenStore (shared instance via BOT_TOKEN as secret) ───────────────────
 export function makeTokenStore(secret) {
     return new TokenStore(secret);
+}
+
+// ── Patch & Auth Classification System ─────────────────────────────────────
+function sleep(ms) {
+    return new Promise((r) => setTimeout(r, ms));
+}
+
+function extractHttpStatus(err) {
+    if (typeof err?.status === 'number') return err.status;
+    const msg = String(err?.message ?? err ?? '');
+    const m = msg.match(/\b(400|401|403|404|405|429|500|502|503|504)\b/);
+    return m ? Number(m[1]) : null;
+}
+
+function isAuthError(err) {
+    const status = extractHttpStatus(err);
+    return status === 401;
+}
+
+function isPatchSuspectError(err) {
+    const status = extractHttpStatus(err);
+    return status === 400 || status === 403 || status === 404 || status === 405;
+}
+
+function classifyFailure(err, fallback = 'Unknown error') {
+    const msg = err?.message ?? String(err ?? fallback);
+    if (isAuthError(err)) {
+        return { kind: 'AUTH_401', label: '🔑 Token Unauthorized (401)', detail: msg };
+    }
+    if (isPatchSuspectError(err)) {
+        const st = extractHttpStatus(err);
+        return {
+            kind: 'PATCH_SUSPECT',
+            label: `🧩 Possible API/Endpoint Patch (HTTP ${st})`,
+            detail: `[PATCH DETECTED] ${msg}`,
+        };
+    }
+    return { kind: 'OTHER', label: '❌ Quest Failed', detail: msg };
+}
+
+async function runWithConcurrency(items, concurrency, worker, signal) {
+    const results = new Array(items.length);
+    let nextIndex = 0;
+
+    async function nextWorker() {
+        while (!signal?.aborted) {
+            const idx = nextIndex++;
+            if (idx >= items.length) break;
+            try {
+                results[idx] = { status: 'fulfilled', value: await worker(items[idx], idx) };
+            } catch (reason) {
+                results[idx] = { status: 'rejected', reason };
+            }
+            if (!signal?.aborted && BATCH_STEP_DELAY_MS > 0) {
+                await sleep(BATCH_STEP_DELAY_MS);
+            }
+        }
+    }
+
+    const workers = Array.from(
+        { length: Math.min(concurrency, items.length) },
+        () => nextWorker(),
+    );
+    await Promise.all(workers);
+
+    for (let i = 0; i < results.length; i++) {
+        if (!results[i]) {
+            results[i] = { status: 'rejected', reason: new Error('Aborted before execution') };
+        }
+    }
+    return results;
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────
@@ -285,7 +359,7 @@ function getQuestMeta(quest, livePercent = null) {
     };
 }
 
-// ── UI Builders (Clean Container Box — No Accent Line, No Thumb/Logo) ──────
+// ── UI Builders ────────────────────────────────────────────────────────────
 
 function buildLinkModal() {
     const modal = new ModalBuilder()
@@ -340,7 +414,7 @@ function buildExpiredTokenCard() {
     const c = new ContainerBuilder();
     c.addTextDisplayComponents(
         text(
-            `# ❌ Token Expired\nYour saved token was rejected by Discord — it has likely expired.\n\n**Your token has been removed.** Re-link with \`/link\` or \`${PREFIX}link\`.`,
+            `# ❌ Token Expired / Unauthorized (401)\nYour saved token was rejected by Discord.\n\n**Your token has been removed & Auto-Quest paused.** Re-link with \`/link\` or \`${PREFIX}link\`.`,
         ),
     );
     return { components: [c], flags: MessageFlags.IsComponentsV2 };
@@ -348,13 +422,14 @@ function buildExpiredTokenCard() {
 
 function buildErrorCard(err) {
     const msg = err?.message ?? String(err);
-    const is401 = msg.includes('401');
     const c = new ContainerBuilder();
     c.addTextDisplayComponents(
         text(
-            is401
-                ? `# ❌ Invalid or Expired Token\nRe-link your token with \`${PREFIX}link\`.`
-                : `# ❌ Error\n${msg.slice(0, 800)}`,
+            isAuthError(err)
+                ? `# ❌ Invalid or Expired Token (401)\nRe-link your token with \`${PREFIX}link\`.`
+                : isPatchSuspectError(err)
+                    ? `# 🧩 Possible Discord API / Endpoint Patch\n${msg.slice(0, 800)}`
+                    : `# ❌ Error\n${msg.slice(0, 800)}`,
         ),
     );
     return { components: [c], flags: MessageFlags.IsComponentsV2 };
@@ -478,7 +553,7 @@ function buildQuestSinglePanelPayload(quests, selectedQuest, opts = {}) {
     };
 }
 
-// ── UI 2: /questall & q Batch Runner UI (Alag UI) ────────────────────────
+// ── UI 2: /questall & q Batch Runner UI ───────────────────────────────────
 function buildQuestAllItemPayload(quest, opts = {}) {
     const {
         index = 0,
@@ -565,8 +640,7 @@ async function runQuestOne(userId, tokenStore, send) {
         manager = await qc.fetchQuests();
         valid = manager.filterQuestsValid();
     } catch (err) {
-        const msg = err?.message ?? String(err);
-        if (msg.includes('401') && tokenStore.has(userId)) {
+        if (isAuthError(err) && tokenStore.has(userId)) {
             tokenStore.remove(userId);
             disableAutoquest(userId);
             await send(buildExpiredTokenCard()).catch(() => {});
@@ -698,9 +772,15 @@ async function runQuestOne(userId, tokenStore, send) {
                         currentStatus = '🛑 Quest Stopped';
                         currentLogs = (currentLogs ? `${currentLogs}\n` : '') + '[STOP] Cancelled by user.';
                     } else if (!done) {
-                        currentStatus = '❌ Quest Failed';
-                        const failLine = logs.filter((l) => l.startsWith('[FAIL]')).slice(-2).join('\n');
-                        if (failLine) currentLogs = `${currentLogs}\n${failLine}`;
+                        const patchLine = logs.find((l) => l.includes('404') || l.includes('405') || l.includes('400') || l.includes('[PATCH'));
+                        if (patchLine) {
+                            currentStatus = '🧩 Possible API Patch';
+                            currentLogs = `${currentLogs}\n[PATCH DETECTED] ${patchLine}`.trim();
+                        } else {
+                            currentStatus = '❌ Quest Failed';
+                            const failLine = logs.filter((l) => l.startsWith('[FAIL]') || l.startsWith('[WARN]') || l.startsWith('[STOP/PATCH]')).slice(-2).join('\n');
+                            if (failLine) currentLogs = `${currentLogs}\n${failLine}`;
+                        }
                     } else {
                         currentPercent = 100;
                         const claimed = await manager.claimRewards(log).catch(() => 0);
@@ -710,9 +790,15 @@ async function runQuestOne(userId, tokenStore, send) {
                 } catch (err) {
                     if (signal.aborted || err?.name === 'AbortError') {
                         currentStatus = '🛑 Quest Stopped';
+                    } else if (isAuthError(err)) {
+                        tokenStore.remove(userId);
+                        disableAutoquest(userId);
+                        currentStatus = '🔑 Token Unauthorized (401)';
+                        currentLogs = `${currentLogs}\n[AUTH 401] Token invalid/expired. Removed & Auto-Quest disabled.`.trim();
                     } else {
-                        currentStatus = '❌ Quest Error';
-                        currentLogs = `${currentLogs}\n[ERROR] ${err?.message ?? String(err)}`.trim();
+                        const info = classifyFailure(err);
+                        currentStatus = info.label;
+                        currentLogs = `${currentLogs}\n${info.detail}`.trim();
                     }
                 } finally {
                     clearUserRun(userId, controller);
@@ -803,7 +889,7 @@ async function runQuestAll(userId, tokenStore, send) {
                     buildQuestAllItemPayload(q, {
                         index: idx,
                         totalCount: valid.length,
-                        statusText: '⚙️ Solving in Batch...',
+                        statusText: '⏳ Queued in Batch...',
                         livePercent: 0,
                     }),
                 ),
@@ -813,13 +899,33 @@ async function runQuestAll(userId, tokenStore, send) {
         const questLogs = valid.map(() => []);
         const lastUiPct = valid.map(() => -1);
         const lastEditTs = valid.map(() => 0);
+        let authAbortTriggered = false;
 
-        const questResults = await Promise.allSettled(
-            valid.map((quest, i) => {
+        const questResults = await runWithConcurrency(
+            valid,
+            BATCH_CONCURRENCY,
+            async (quest, i) => {
+                if (signal.aborted) throw new Error('Batch stopped');
+
+                await progressMsgs[i].edit(
+                    buildQuestAllItemPayload(quest, {
+                        index: i,
+                        totalCount: valid.length,
+                        statusText: '⚙️ Solving in Batch...',
+                        customLogs: questLogs[i].slice(-10).join('\n') || `[START] Running ${quest.config?.messages?.quest_name ?? quest.id}`,
+                        livePercent: percents[i],
+                    }),
+                ).catch(() => {});
+
                 const log = (m) => {
                     const line = String(m);
                     console.log(line);
                     questLogs[i].push(line);
+
+                    if (line.includes('401') && !authAbortTriggered) {
+                        authAbortTriggered = true;
+                        controller.abort();
+                    }
 
                     const parsedPct = extractPercentFromLog(line);
                     if (parsedPct != null && parsedPct > percents[i]) {
@@ -842,9 +948,39 @@ async function runQuestAll(userId, tokenStore, send) {
                         }
                     }
                 };
-                return manager.doingQuest(quest, log, signal);
-            }),
+
+                try {
+                    return await manager.doingQuest(quest, log, signal);
+                } catch (err) {
+                    if (isAuthError(err) && !authAbortTriggered) {
+                        authAbortTriggered = true;
+                        controller.abort();
+                    }
+                    throw err;
+                }
+            },
+            signal,
         );
+
+        if (authAbortTriggered) {
+            tokenStore.remove(userId);
+            disableAutoquest(userId);
+            await Promise.allSettled(
+                valid.map((q, idx) =>
+                    progressMsgs[idx].edit(
+                        buildQuestAllItemPayload(q, {
+                            index: idx,
+                            totalCount: valid.length,
+                            statusText: '🔑 Unauthorized (401) — Aborted',
+                            customLogs: questLogs[idx].slice(-6).join('\n') || '[AUTH 401] Token rejected by Discord. Batch stopped.',
+                            livePercent: percents[idx],
+                        }),
+                    ),
+                ),
+            );
+            await send(buildExpiredTokenCard()).catch(() => {});
+            return false;
+        }
 
         if (signal.aborted) {
             await Promise.allSettled(
@@ -869,15 +1005,19 @@ async function runQuestAll(userId, tokenStore, send) {
         await Promise.allSettled(
             skipped.map((q) => {
                 const idx = valid.indexOf(q);
-                const failLogs = questLogs[idx].filter((l) => l.startsWith('[FAIL]'));
-                const reason = questResults[idx].status === 'rejected'
-                    ? questResults[idx].reason?.message ?? 'Unknown error'
-                    : failLogs.slice(-2).join('\n') || questLogs[idx].slice(-3).join('\n') || 'Could not be completed automatically.';
+                const errObj = questResults[idx].status === 'rejected' ? questResults[idx].reason : null;
+                const failLogs = questLogs[idx].filter((l) => l.startsWith('[FAIL]') || l.startsWith('[WARN]') || l.startsWith('[STOP/PATCH]') || l.includes('404') || l.includes('405') || l.includes('400'));
+                const info = errObj ? classifyFailure(errObj) : null;
+                const isPatch = info?.kind === 'PATCH_SUSPECT' || failLogs.some((l) => l.includes('404') || l.includes('405') || l.includes('400'));
+                const reason = info?.detail
+                    || failLogs.slice(-2).join('\n')
+                    || questLogs[idx].slice(-3).join('\n')
+                    || 'Could not be completed automatically.';
                 return progressMsgs[idx].edit(
                     buildQuestAllItemPayload(q, {
                         index: idx,
                         totalCount: valid.length,
-                        statusText: '❌ Batch Failed',
+                        statusText: isPatch ? '🧩 Possible API Patch' : '❌ Batch Failed',
                         customLogs: reason,
                         livePercent: percents[idx] > 0 ? percents[idx] : 0,
                     }),
@@ -888,7 +1028,7 @@ async function runQuestAll(userId, tokenStore, send) {
         if (completed.length === 0) {
             const c = new ContainerBuilder();
             c.addTextDisplayComponents(
-                text(`# ⚠️ No Quests Auto-Completed\nAll quests require manual completion via the Discord desktop or mobile app.`),
+                text(`# ⚠️ No Quests Auto-Completed\nCheck batch cards above for 401 auth or 400/404/405 patch details.`),
             );
             await send({ components: [c], flags: MessageFlags.IsComponentsV2 });
             return false;
@@ -915,8 +1055,7 @@ async function runQuestAll(userId, tokenStore, send) {
         return true;
     } catch (err) {
         if (signal.aborted || err?.name === 'AbortError') return false;
-        const msg = err?.message ?? String(err);
-        if (msg.includes('401') && tokenStore.has(userId)) {
+        if (isAuthError(err) && tokenStore.has(userId)) {
             tokenStore.remove(userId);
             disableAutoquest(userId);
             await send(buildExpiredTokenCard()).catch(() => {});
@@ -1408,14 +1547,14 @@ export async function runAutoquestForUser(userId, quest, tokenStore, discordClie
     } catch (err) {
         const msg = err?.message ?? String(err);
         console.error(`[AutoQuest:${userId}] Error:`, msg);
-        if (msg.includes('401')) {
+        if (isAuthError(err) || msg.includes('401')) {
             tokenStore.remove(userId);
             disableAutoquest(userId);
             try {
                 const user = await discordClient.users.fetch(userId);
                 const dm = await user.createDM();
                 const c = new ContainerBuilder();
-                c.addTextDisplayComponents(text(`# 🤖 Auto-Quest Paused\nYour saved token expired. Run \`${PREFIX}link\` to re-link, then \`${PREFIX}autoquest\` to re-enable.`));
+                c.addTextDisplayComponents(text(`# 🤖 Auto-Quest Paused\nYour saved token expired (401). Run \`${PREFIX}link\` to re-link, then \`${PREFIX}autoquest\` to re-enable.`));
                 await dm.send({ components: [c], flags: MessageFlags.IsComponentsV2 });
             } catch {}
         }
