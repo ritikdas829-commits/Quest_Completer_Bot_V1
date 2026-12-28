@@ -1,11 +1,10 @@
 import 'dotenv/config';
 import { Client, GatewayIntentBits, Collection, Partials } from 'discord.js';
-import { readdirSync } from 'fs';
+import { readdirSync, writeFileSync, existsSync } from 'fs';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { dirname, join } from 'path';
 import deployCommands from './utils/deployCommands.js';
 import { makeTokenStore } from './commands/questCommands.js';
-import { writeFileSync, existsSync } from 'fs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = dirname(__filename);
@@ -35,14 +34,16 @@ function banner() {
 }
 
 const TOKEN = process.env.DISCORD_TOKEN;
-if (!TOKEN) { console.error('DISCORD_TOKEN is not set.'); process.exit(1); }
+if (!TOKEN) {
+    console.error('DISCORD_TOKEN is not set.');
+    process.exit(1);
+}
 
 // Ensure data files exist
 if (!existsSync('tokens.json'))    writeFileSync('tokens.json', '{}');
 if (!existsSync('autoquest.json')) writeFileSync('autoquest.json', '[]');
 
 banner();
-await deployCommands(TOKEN, process.env.DISCORD_CLIENT_ID);
 
 const client = new Client({
     intents: [
@@ -58,27 +59,55 @@ client.commands       = new Collection();
 client.prefixCommands = new Collection();
 client.tokenStore     = makeTokenStore(TOKEN);
 
+const IGNORED_EXPORTS = new Set([
+    'default',
+    'makeTokenStore',
+    'handleLinkModal',
+    'handleLinkPromptButton',
+    'runAutoquestForUser',
+]);
+
+function registerCommandEntry(file, cmd) {
+    if (!cmd) return;
+    if (cmd.data?.name) {
+        if (client.commands.has(cmd.data.name)) {
+            console.warn(`[WARN] Duplicate slash command "${cmd.data.name}" in ${file} skipped.`);
+        } else {
+            client.commands.set(cmd.data.name, cmd);
+        }
+    }
+    if (cmd.prefix) {
+        if (client.prefixCommands.has(cmd.prefix)) {
+            console.warn(`[WARN] Duplicate prefix command "${cmd.prefix}" in ${file} skipped.`);
+        } else {
+            client.prefixCommands.set(cmd.prefix, cmd);
+        }
+    }
+}
+
 const commandFiles = readdirSync(join(__dirname, 'commands')).filter(f => f.endsWith('.js'));
 for (const file of commandFiles) {
     const mod = await import(pathToFileURL(join(__dirname, 'commands', file)).href);
-    // Single default export
     if (mod.default) {
-        const cmd = mod.default;
-        if (cmd?.data)   client.commands.set(cmd.data.name, cmd);
-        if (cmd?.prefix) client.prefixCommands.set(cmd.prefix, cmd);
+        registerCommandEntry(file, mod.default);
     }
-    // Named exports (questCommands.js has multiple)
     for (const [key, cmd] of Object.entries(mod)) {
-        if (key === 'default' || key === 'makeTokenStore' || key === 'handleLinkModal' || key === 'handleLinkPromptButton' || key === 'runAutoquestForUser') continue;
-        if (cmd?.data)   client.commands.set(cmd.data.name, cmd);
-        if (cmd?.prefix) client.prefixCommands.set(cmd.prefix, cmd);
+        if (IGNORED_EXPORTS.has(key)) continue;
+        registerCommandEntry(file, cmd);
     }
+}
+
+try {
+    await deployCommands(TOKEN, process.env.DISCORD_CLIENT_ID);
+} catch (err) {
+    console.error('[DeployCommands Error]:', err?.message ?? err);
 }
 
 const eventFiles = readdirSync(join(__dirname, 'events')).filter(f => f.endsWith('.js'));
 for (const file of eventFiles) {
     const mod   = await import(pathToFileURL(join(__dirname, 'events', file)).href);
     const event = mod.default;
+    if (!event?.name || typeof event.execute !== 'function') continue;
     if (event.once) {
         client.once(event.name, (...args) => event.execute(...args, client));
     } else {
