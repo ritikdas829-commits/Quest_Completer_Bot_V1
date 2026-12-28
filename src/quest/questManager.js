@@ -9,6 +9,15 @@ const QuestTaskConfigType = {
     WATCH_VIDEO_ON_MOBILE: 'WATCH_VIDEO_ON_MOBILE',
 };
 
+const PATCH_OR_ENDPOINT_STATUSES = new Set([400, 404, 405]);
+
+function isFatalEndpointError(err) {
+    if (isAuthStatusError(err)) return true;
+    if (PATCH_OR_ENDPOINT_STATUSES.has(err?.status)) return true;
+    const msg = String(err?.message ?? err ?? '');
+    return /\b(400|401|403|404|405)\b/.test(msg);
+}
+
 export class QuestManager {
     #quests = new Map();
     client;
@@ -109,7 +118,7 @@ export class QuestManager {
             try {
                 await this.acceptQuest(quest.id);
             } catch (err) {
-                log(`Could not enroll in "${questName}": ${err.message}`);
+                log(`[PATCH/ERR] Could not enroll in "${questName}": ${err.message}`);
                 return false;
             }
         }
@@ -160,19 +169,21 @@ export class QuestManager {
                         const res = await this.client.post(`/quests/${quest.id}/video-progress`, {
                             timestamp: Math.min(secondsNeeded, timestamp + Math.random()),
                         });
-                        secondsDone = Math.min(secondsNeeded, timestamp);
                         consecutiveErrors = 0;
                         const status = extractStatus(res);
                         if (status && typeof status === 'object') {
                             quest.updateUserStatus(status);
                         }
+                        const serverProgress = readProgress(quest, eventName, taskName);
+                        secondsDone = Math.max(serverProgress, Math.min(secondsNeeded, timestamp));
+                        log(`[CHECK] "${questName}" progress=${secondsDone}/${secondsNeeded}`);
                         if (res?.completed_at || res?.user_status?.completed_at || quest.isCompleted()) {
                             completedFlag = true;
                             break;
                         }
                     } catch (err) {
-                        if (isAuthStatusError(err)) {
-                            log(`Auth error during video progress for "${questName}": ${err.message}. Stopping.`);
+                        if (isFatalEndpointError(err)) {
+                            log(`[STOP/PATCH] Stopping video progress for "${questName}": ${err.message}`);
                             return false;
                         }
                         consecutiveErrors++;
@@ -195,15 +206,16 @@ export class QuestManager {
                     quest.updateUserStatus(status);
                 }
             } catch (err) {
-                if (isAuthStatusError(err)) {
-                    log(`Auth error finalizing video progress for "${questName}": ${err.message}.`);
+                if (isFatalEndpointError(err)) {
+                    log(`[STOP/PATCH] Finalizing video progress failed for "${questName}": ${err.message}`);
                     return false;
                 }
             }
 
             await this.#refreshQuestStatus(quest);
-            if (!quest.isCompleted() && secondsDone < secondsNeeded) {
-                log(`Quest "${questName}" did not complete all required progress.`);
+            const finalDone = readProgress(quest, eventName, taskName);
+            if (!quest.isCompleted() && finalDone < secondsNeeded) {
+                log(`[WARN] Quest "${questName}" did not complete all required progress (${finalDone}/${secondsNeeded}).`);
                 return false;
             }
 
@@ -231,8 +243,8 @@ export class QuestManager {
                     quest.updateUserStatus(extractStatus(res));
                     consecutiveErrors = 0;
                 } catch (err) {
-                    if (isAuthStatusError(err)) {
-                        log(`Auth error during heartbeat for "${questName}": ${err.message}. Stopping.`);
+                    if (isFatalEndpointError(err)) {
+                        log(`[STOP/PATCH] Heartbeat stopped for "${questName}": ${err.message}`);
                         return false;
                     }
                     consecutiveErrors++;
@@ -262,6 +274,12 @@ export class QuestManager {
             } catch { /* best effort */ }
 
             await this.#refreshQuestStatus(quest);
+            const finalDone = readProgress(quest, eventName, taskName);
+            if (!quest.isCompleted() && finalDone < secondsNeeded) {
+                log(`[WARN] Quest "${questName}" ended without completion (${finalDone}/${secondsNeeded}).`);
+                return false;
+            }
+
             log(`Quest "${questName}" completed!`);
             return true;
 
