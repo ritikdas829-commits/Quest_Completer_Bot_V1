@@ -25,25 +25,48 @@ const col = {
 const tag  = `${col.purple}${col.bright}  [SlashCmds]${col.reset}`;
 const line = `${col.purple}${col.bright}  ─────────────────────────────────────${col.reset}`;
 
+const IGNORED_EXPORTS = new Set([
+    'makeTokenStore',
+    'handleLinkModal',
+    'handleLinkPromptButton',
+    'runAutoquestForUser',
+]);
+
 export default async function deployCommands(token, clientId) {
     if (!token || !clientId) {
         console.log(`${tag} ${col.red}Missing TOKEN or CLIENT_ID — skipping slash command deploy.${col.reset}`);
         return;
     }
 
-    const commands = [];
+    const uniqueCommands = new Map();
     const commandFiles = readdirSync(join(__dirname, '../commands')).filter(f => f.endsWith('.js'));
+
+    const addCommand = (file, key, cmd) => {
+        if (!cmd?.data?.toJSON) return;
+        const json = cmd.data.toJSON();
+        if (!json?.name) return;
+
+        if (uniqueCommands.has(json.name)) {
+            console.log(
+                `${tag} ${col.red}  ! Duplicate slash command "${json.name}" skipped (${file} -> ${key})${col.reset}`
+            );
+            return;
+        }
+        uniqueCommands.set(json.name, json);
+    };
 
     for (const file of commandFiles) {
         const mod = await import(pathToFileURL(join(__dirname, '../commands', file)).href);
-        // default export
-        if (mod.default?.data) commands.push(mod.default.data.toJSON());
-        // named exports (e.g. questCommands.js)
+        if (mod.default?.data) {
+            addCommand(file, 'default', mod.default);
+        }
         for (const [key, val] of Object.entries(mod)) {
-            if (key === 'default') continue;
-            if (val?.data?.toJSON) commands.push(val.data.toJSON());
+            if (key === 'default' || IGNORED_EXPORTS.has(key)) continue;
+            addCommand(file, key, val);
         }
     }
+
+    const commands = Array.from(uniqueCommands.values());
 
     console.log(line);
     console.log(`${tag} ${col.white}${col.bright}Registering slash commands...${col.reset}`);
