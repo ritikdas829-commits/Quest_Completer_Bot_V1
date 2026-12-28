@@ -12,9 +12,15 @@ function sleep(ms) {
 }
 
 export function isAuthStatusError(err) {
-    if (err?.status === 401 || err?.status === 403) return true;
+    if (err?.status === 401) return true;
     const msg = String(err?.message ?? err ?? '');
-    return /\b(401|403)\b/.test(msg);
+    return /\b401\b/.test(msg);
+}
+
+export function isForbiddenStatusError(err) {
+    if (err?.status === 403) return true;
+    const msg = String(err?.message ?? err ?? '');
+    return /\b403\b/.test(msg);
 }
 
 export class QuestClient {
@@ -29,20 +35,35 @@ export class QuestClient {
         return Boolean(this.#token);
     }
 
+    #getSafeProperties() {
+        const props = Constants?.Properties;
+        if (props && typeof props === 'object') return props;
+        return {
+            os: 'Windows',
+            browser: 'Discord Client',
+            system_locale: 'en-US',
+        };
+    }
+
     #buildHeaders() {
-        const superProps = Buffer.from(JSON.stringify(Constants.Properties)).toString('base64');
-        const locale = Constants.Properties.system_locale || 'en-US';
+        const props = this.#getSafeProperties();
+        const superProps = Buffer.from(JSON.stringify(props)).toString('base64');
+        const locale = props.system_locale || 'en-US';
         let timezone = 'UTC';
         try {
             timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
         } catch {
             timezone = 'UTC';
         }
-        const platform = Constants.Properties.os || 'Windows';
+        const platform = props.os || 'Windows';
+        const userAgent =
+            typeof Constants?.USER_AGENT === 'string' && Constants.USER_AGENT.trim()
+                ? Constants.USER_AGENT.trim()
+                : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36';
 
         return {
             'Authorization':      this.#token,
-            'User-Agent':         Constants.USER_AGENT,
+            'User-Agent':         userAgent,
             'Content-Type':       'application/json',
             'accept-language':    locale,
             'origin':             'https://discord.com',
@@ -71,7 +92,13 @@ export class QuestClient {
         }
     }
 
-    async #request(method, path, body, query) {
+    async #request(method, path, body, query, signal) {
+        if (signal?.aborted) {
+            const err = new Error(`Request aborted for ${method} ${path}`);
+            err.name = 'AbortError';
+            throw err;
+        }
+
         if (!this.#token) {
             const err = new Error(`401: Missing token for ${method} ${path}`);
             err.status = 401;
@@ -81,14 +108,26 @@ export class QuestClient {
         const url = `${BASE_URL}${path}${query ? `?${query}` : ''}`;
 
         for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+            if (signal?.aborted) {
+                const err = new Error(`Request aborted for ${method} ${path}`);
+                err.name = 'AbortError';
+                throw err;
+            }
+
             let res;
             try {
                 res = await fetch(url, {
                     method,
                     headers: this.#buildHeaders(),
                     body: body !== undefined ? JSON.stringify(body) : undefined,
+                    signal,
                 });
             } catch (err) {
+                if (signal?.aborted || err?.name === 'AbortError') {
+                    const abortErr = new Error(`Request aborted for ${method} ${path}`);
+                    abortErr.name = 'AbortError';
+                    throw abortErr;
+                }
                 if (attempt < MAX_RETRIES) {
                     await sleep((2 ** attempt) * 1000);
                     continue;
@@ -129,21 +168,22 @@ export class QuestClient {
         throw new Error(`Max retries exceeded for ${method} ${path}`);
     }
 
-    async get(path, query) {
-        return this.#request('GET', path, undefined, query);
+    async get(path, query, signal) {
+        return this.#request('GET', path, undefined, query, signal);
     }
 
-    async post(path, body) {
-        return this.#request('POST', path, body);
+    async post(path, body, signal) {
+        return this.#request('POST', path, body, undefined, signal);
     }
 
-    async rawCall(method, path, body, base = 'v10') {
+    async rawCall(method, path, body, base = 'v10', signal) {
         const baseUrl = base === 'v9' ? BASE_URL_V9 : BASE_URL;
         try {
             const res = await fetch(`${baseUrl}${path}`, {
                 method,
                 headers: this.#buildHeaders(),
                 body: body !== undefined ? JSON.stringify(body) : undefined,
+                signal,
             });
             return {
                 status: res.status,
@@ -155,12 +195,12 @@ export class QuestClient {
         }
     }
 
-    async fetchQuests() {
-        const response = await this.get('/quests/@me');
+    async fetchQuests(signal) {
+        const response = await this.get('/quests/@me', undefined, signal);
         this.questManager = QuestManager.fromResponse(this, response ?? { quests: [] });
         return this.questManager;
     }
 
-    async fetchQuestsRaw() { return this.get('/quests/@me'); }
-    async fetchUserRaw()   { return this.get('/users/@me'); }
+    async fetchQuestsRaw(signal) { return this.get('/quests/@me', undefined, signal); }
+    async fetchUserRaw(signal)   { return this.get('/users/@me', undefined, signal); }
 }
