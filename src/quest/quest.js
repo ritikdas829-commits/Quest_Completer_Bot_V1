@@ -1,22 +1,27 @@
 export class Quest {
     #data;
 
-    constructor(data) {
-        this.#data = data;
+    constructor(data = {}) {
+        this.#data = data ?? {};
     }
 
     static create(data) {
         return new Quest(data);
     }
 
-    get id() { return this.#data.id; }
-    get config() { return this.#data.config; }
-    get userStatus() { return this.#data.user_status; }
-    get targetedContent() { return this.#data.targeted_content; }
-    get preview() { return this.#data.preview; }
+    get id() { return this.#data?.id; }
+    get config() { return this.#data?.config ?? {}; }
+    get userStatus() { return this.#data?.user_status ?? null; }
+    get targetedContent() { return this.#data?.targeted_content; }
+    get preview() { return this.#data?.preview; }
 
     isExpired(reference = new Date()) {
-        return reference.getTime() > new Date(this.#data.config.expires_at).getTime();
+        const exp = this.#data?.config?.expires_at;
+        if (!exp) return false;
+        const expMs = new Date(exp).getTime();
+        if (Number.isNaN(expMs)) return false;
+        const refMs = reference instanceof Date ? reference.getTime() : new Date(reference).getTime();
+        return refMs > expMs;
     }
 
     isCompleted() {
@@ -32,6 +37,10 @@ export class Quest {
     }
 
     updateUserStatus(userStatus) {
-        this.#data.user_status = userStatus;
+        if (!userStatus || typeof userStatus !== 'object') return;
+        this.#data.user_status = {
+            ...(this.#data.user_status ?? {}),
+            ...userStatus,
+        };
     }
 }
